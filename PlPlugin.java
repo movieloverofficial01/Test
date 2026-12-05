@@ -5,7 +5,14 @@ import android.content.Context;
 import android.media.AudioManager;
 import android.provider.Settings;
 import android.app.PictureInPictureParams;
+import android.content.ContentUris;
 import android.content.Intent;
+import android.net.TrafficStats;
+import android.provider.MediaStore;
+import android.util.Size;
+import com.getcapacitor.PermissionState;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.util.Base64;
@@ -68,7 +75,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-@CapacitorPlugin(name = "Pl")
+@CapacitorPlugin(
+  name = "Pl",
+  permissions = {
+    @Permission(strings = { "android.permission.READ_MEDIA_VIDEO" }, alias = "vid33"),
+    @Permission(strings = { "android.permission.READ_EXTERNAL_STORAGE" }, alias = "vidOld")
+  }
+)
 public class PlPlugin extends Plugin {
 
   public static volatile boolean autoPip = false;
@@ -718,9 +731,121 @@ public class PlPlugin extends Plugin {
   }
 
   @PluginMethod
+  public void rx(PluginCall call) {
+    JSObject o = new JSObject();
+    o.put("b", TrafficStats.getUidRxBytes(android.os.Process.myUid()));
+    call.resolve(o);
+  }
+
+  @PluginMethod
+  public void subPos(PluginCall call) {
+    final double f = call.getDouble("f", 0.08);
+    ui(() -> {
+      if (pv == null) return;
+      SubtitleView sv = pv.getSubtitleView();
+      if (sv != null) sv.setBottomPaddingFraction((float) Math.max(0.0, Math.min(0.9, f)));
+    });
+    call.resolve();
+  }
+
+  private String vAlias() {
+    return Build.VERSION.SDK_INT >= 33 ? "vid33" : "vidOld";
+  }
+
+  @PluginMethod
+  public void videos(PluginCall call) {
+    if (getPermissionState(vAlias()) == PermissionState.GRANTED) {
+      listVideos(call);
+    } else if (Boolean.TRUE.equals(call.getBoolean("ask", false))) {
+      requestPermissionForAlias(vAlias(), call, "videosPerm");
+    } else {
+      JSObject o = new JSObject();
+      o.put("perm", false);
+      call.resolve(o);
+    }
+  }
+
+  @PermissionCallback
+  private void videosPerm(PluginCall call) {
+    if (getPermissionState(vAlias()) == PermissionState.GRANTED) {
+      listVideos(call);
+    } else {
+      JSObject o = new JSObject();
+      o.put("perm", false);
+      call.resolve(o);
+    }
+  }
+
+  private void listVideos(final PluginCall call) {
+    final int n = call.getInt("n", 30);
+    new Thread(new Runnable() {
+      public void run() {
+        JSArray arr = new JSArray();
+        Cursor c = null;
+        try {
+          String[] cols = {
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            MediaStore.Video.Media.SIZE,
+            MediaStore.Video.Media.DURATION,
+            MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME
+          };
+          c = getContext().getContentResolver().query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cols, null, null, MediaStore.Video.Media.DATE_ADDED + " DESC");
+          while (c != null && c.moveToNext() && arr.length() < n) {
+            long size = c.isNull(2) ? 0L : c.getLong(2);
+            if (size <= 0) continue;
+            JSObject x = new JSObject();
+            x.put("uri", ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, c.getLong(0)).toString());
+            x.put("name", c.isNull(1) ? "video" : c.getString(1));
+            x.put("size", size);
+            x.put("dur", c.isNull(3) ? 0L : c.getLong(3));
+            x.put("added", c.isNull(4) ? 0L : c.getLong(4));
+            x.put("folder", c.isNull(5) ? "" : c.getString(5));
+            arr.put(x);
+          }
+        } catch (Exception e) {
+        } finally {
+          if (c != null) c.close();
+        }
+        JSObject o = new JSObject();
+        o.put("perm", true);
+        o.put("files", arr);
+        call.resolve(o);
+      }
+    }).start();
+  }
+
+  @PluginMethod
+  public void vthumb(final PluginCall call) {
+    final String u = call.getString("uri", "");
+    final int w = Math.max(64, call.getInt("w", 320));
+    new Thread(new Runnable() {
+      public void run() {
+        JSObject o = new JSObject();
+        try {
+          Uri uri = Uri.parse(u);
+          Bitmap b;
+          if (Build.VERSION.SDK_INT >= 29) {
+            b = getContext().getContentResolver().loadThumbnail(uri, new Size(w, Math.round(w * 9f / 16f)), null);
+          } else {
+            b = MediaStore.Video.Thumbnails.getThumbnail(getContext().getContentResolver(), ContentUris.parseId(uri), MediaStore.Video.Thumbnails.MINI_KIND, null);
+          }
+          if (b != null) {
+            ByteArrayOutputStream bo = new ByteArrayOutputStream();
+            b.compress(Bitmap.CompressFormat.JPEG, 60, bo);
+            o.put("img", "data:image/jpeg;base64," + Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP));
+          }
+        } catch (Throwable e) { }
+        call.resolve(o);
+      }
+    }).start();
+  }
+
+  @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 4);
+    o.put("v", 5);
     call.resolve(o);
   }
 
