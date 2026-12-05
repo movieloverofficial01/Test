@@ -10,6 +10,8 @@ import android.provider.Settings;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.pm.ActivityInfo;
+import android.net.ConnectivityManager;
+import android.os.PowerManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -127,7 +129,31 @@ public class DlPlugin extends Plugin {
   @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 3);
+    o.put("v", 4);
+    call.resolve(o);
+  }
+
+  @PluginMethod
+  public void net(PluginCall call) {
+    boolean cell = false;
+    try {
+      ConnectivityManager cm = (ConnectivityManager) getContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+      cell = cm.isActiveNetworkMetered();
+    } catch (Exception e) { }
+    JSObject o = new JSObject();
+    o.put("cell", cell);
+    call.resolve(o);
+  }
+
+  @PluginMethod
+  public void power(PluginCall call) {
+    boolean save = false;
+    try {
+      PowerManager pm = (PowerManager) getContext().getSystemService(Context.POWER_SERVICE);
+      save = pm.isPowerSaveMode();
+    } catch (Exception e) { }
+    JSObject o = new JSObject();
+    o.put("save", save);
     call.resolve(o);
   }
 
@@ -540,6 +566,7 @@ public class DlPlugin extends Plugin {
           emit(id, "pause", done, total, 0, uri, true, null);
         }
       } else {
+        try { if (fch.size() > total) fch.truncate(total); } catch (Exception e) { }
         finish(cr, uri);
         clearSegs(uri);
         emit(id, "done", total, total, 0, uri, true, null);

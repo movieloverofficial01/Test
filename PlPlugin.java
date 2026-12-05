@@ -6,6 +6,13 @@ import android.media.AudioManager;
 import android.provider.Settings;
 import android.app.PictureInPictureParams;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.util.Base64;
+import android.view.PixelCopy;
+import android.view.SurfaceView;
+import android.view.TextureView;
+import java.io.ByteArrayOutputStream;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.media.audiofx.BassBoost;
@@ -64,6 +71,9 @@ import java.util.Locale;
 @CapacitorPlugin(name = "Pl")
 public class PlPlugin extends Plugin {
 
+  public static volatile boolean autoPip = false;
+  public static volatile boolean wantPlay = false;
+  private static volatile boolean bgPlay = false;
   private ExoPlayer player;
   private PlayerView pv;
   private LoudnessEnhancer le;
@@ -122,6 +132,11 @@ public class PlPlugin extends Plugin {
       } else {
         notifyListeners("pl", snap("state"));
       }
+    }
+
+    @Override
+    public void onPlayWhenReadyChanged(boolean pw, int reason) {
+      wantPlay = pw;
     }
 
     @Override
@@ -260,6 +275,29 @@ public class PlPlugin extends Plugin {
       player = null;
     }
     ready = false;
+    wantPlay = false;
+  }
+
+  private DefaultRenderersFactory newRf() {
+    String[] names = {
+      "io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory",
+      "io.github.anilbeesetti.nextlib.media3ext.NextRenderersFactory"
+    };
+    for (String n : names) {
+      try {
+        Object o = Class.forName(n).getConstructor(Context.class).newInstance(getContext());
+        return (DefaultRenderersFactory) o;
+      } catch (Throwable t) { }
+    }
+    return new DefaultRenderersFactory(getContext());
+  }
+
+  private void applyWake() {
+    if (player == null) return;
+    try {
+      boolean ok = getContext().checkSelfPermission("android.permission.WAKE_LOCK") == PackageManager.PERMISSION_GRANTED;
+      player.setWakeMode(bgPlay && ok ? C.WAKE_MODE_NETWORK : C.WAKE_MODE_NONE);
+    } catch (Exception e) { }
   }
 
   private void applyMax(int h) {
@@ -310,7 +348,7 @@ public class PlPlugin extends Plugin {
               return all;
             }
           };
-          DefaultRenderersFactory rf = new DefaultRenderersFactory(getContext())
+          DefaultRenderersFactory rf = newRf()
             .setExtensionRendererMode(mode)
             .setEnableDecoderFallback(!"HW".equals(dec))
             .setMediaCodecSelector(sel);
@@ -335,6 +373,7 @@ public class PlPlugin extends Plugin {
             .setMediaSourceFactory(msf)
             .setLoadControl(lc)
             .build();
+          applyWake();
           player.addListener(listener);
           pv.setPlayer(player);
           pv.setScaleX(1f);
@@ -344,6 +383,7 @@ public class PlPlugin extends Plugin {
           player.setPlaybackSpeed((float) speed);
           player.prepare();
           player.setPlayWhenReady(true);
+          wantPlay = true;
           pv.setVisibility(View.VISIBLE);
           getBridge().getWebView().setBackgroundColor(Color.TRANSPARENT);
           handler.post(tick);
@@ -603,9 +643,84 @@ public class PlPlugin extends Plugin {
   }
 
   @PluginMethod
+  public void cfg(PluginCall call) {
+    bgPlay = Boolean.TRUE.equals(call.getBoolean("bg", false));
+    autoPip = Boolean.TRUE.equals(call.getBoolean("pip", false));
+    ui(() -> applyWake());
+    call.resolve();
+  }
+
+  private boolean blank(Bitmap b) {
+    try {
+      int w = b.getWidth();
+      int h = b.getHeight();
+      long sum = 0;
+      int n = 0;
+      for (int y = 1; y < 9; y++) {
+        for (int x = 1; x < 9; x++) {
+          int c = b.getPixel(w * x / 10, h * y / 10);
+          sum += ((c >> 16) & 255) + ((c >> 8) & 255) + (c & 255);
+          n += 3;
+        }
+      }
+      return n > 0 && sum / n < 6;
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  private void thumbDone(PluginCall call, Bitmap b) {
+    JSObject o = new JSObject();
+    try {
+      if (b != null && !blank(b)) {
+        ByteArrayOutputStream bo = new ByteArrayOutputStream();
+        b.compress(Bitmap.CompressFormat.JPEG, 60, bo);
+        o.put("img", "data:image/jpeg;base64," + Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP));
+      }
+    } catch (Exception e) { }
+    call.resolve(o);
+  }
+
+  @PluginMethod
+  public void thumb(final PluginCall call) {
+    final int w = Math.max(64, call.getInt("w", 320));
+    ui(() -> {
+      try {
+        if (player == null || pv == null) {
+          call.resolve(new JSObject());
+          return;
+        }
+        View vv = pv.getVideoSurfaceView();
+        VideoSize vs = player.getVideoSize();
+        if (vv == null || vs.width <= 0 || vs.height <= 0) {
+          call.resolve(new JSObject());
+          return;
+        }
+        int bh = Math.max(1, Math.round(w * (float) vs.height / vs.width));
+        final Bitmap bmp = Bitmap.createBitmap(w, bh, Bitmap.Config.ARGB_8888);
+        if (vv instanceof TextureView) {
+          thumbDone(call, ((TextureView) vv).getBitmap(bmp));
+        } else if (vv instanceof SurfaceView && Build.VERSION.SDK_INT >= 26) {
+          PixelCopy.request((SurfaceView) vv, bmp, new PixelCopy.OnPixelCopyFinishedListener() {
+            @Override
+            public void onPixelCopyFinished(int r) {
+              if (r == PixelCopy.SUCCESS) thumbDone(call, bmp);
+              else call.resolve(new JSObject());
+            }
+          }, handler);
+        } else {
+          call.resolve(new JSObject());
+        }
+      } catch (Exception e) {
+        call.resolve(new JSObject());
+      }
+    });
+  }
+
+  @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 3);
+    o.put("v", 4);
     call.resolve(o);
   }
 
@@ -785,6 +900,13 @@ public class PlPlugin extends Plugin {
     o.put("name", name);
     o.put("size", size);
     return o;
+  }
+
+  @Override
+  protected void handleOnStop() {
+    if (player != null && !bgPlay) {
+      try { player.pause(); } catch (Exception e) { }
+    }
   }
 
   @Override

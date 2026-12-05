@@ -1,5 +1,7 @@
 package com.moflixbd.app;
 
+import android.app.PictureInPictureParams;
+import android.content.res.Configuration;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
@@ -60,6 +62,24 @@ public class MainActivity extends BridgeActivity {
         ViewCompat.setSystemGestureExclusionRects(v, rects);
       }
     });
+  }
+
+  @Override
+  public void onUserLeaveHint() {
+    super.onUserLeaveHint();
+    if (PlPlugin.autoPip && PlPlugin.wantPlay && Build.VERSION.SDK_INT >= 26) {
+      try {
+        enterPictureInPictureMode(new PictureInPictureParams.Builder().build());
+      } catch (Exception e) { }
+    }
+  }
+
+  @Override
+  public void onPictureInPictureModeChanged(boolean inPip, Configuration cfg) {
+    super.onPictureInPictureModeChanged(inPip, cfg);
+    try {
+      getBridge().getWebView().evaluateJavascript("window.__pip&&window.__pip(" + inPip + ")", null);
+    } catch (Exception e) { }
   }
 
   @Override
