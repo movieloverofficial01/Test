@@ -39,7 +39,8 @@ jobs:
           cp DlPlugin.java PlPlugin.java MainActivity.java $D/
           M=android/app/src/main/AndroidManifest.xml
           sed -i 's/<application/<application android:usesCleartextTraffic="true"/' $M
-          sed -i 's/<activity /<activity android:supportsPictureInPicture="true" /' $M
+          sed -i 's/<activity\b/<activity android:supportsPictureInPicture="true"/' $M
+          sed -i 's|<application|<uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <application|' $M
           S=android/app/src/main/res/values/styles.xml
           sed -i '/name="AppTheme.NoActionBar"/a\        <item name="android:windowBackground">#15141A</item>\n        <item name="android:statusBarColor">#15141A</item>\n        <item name="android:navigationBarColor">#15141A</item>\n        <item name="android:windowLightStatusBar">false</item>' $S
           sed -i '/^dependencies {/a\    implementation "androidx.media3:media3-exoplayer:1.5.1"\n    implementation "androidx.media3:media3-exoplayer-hls:1.5.1"\n    implementation "androidx.media3:media3-ui:1.5.1"\n    implementation "androidx.media3:media3-database:1.5.1"\n    implementation "androidx.media3:media3-datasource:1.5.1"\n    implementation "org.jellyfin.media3:media3-ffmpeg-decoder:1.5.1+1"' android/app/build.gradle
@@ -48,7 +49,21 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug || { echo "Retrying without FFmpeg decoder"; sed -i '/media3-ffmpeg-decoder/d' app/build.gradle; ./gradlew assembleDebug; }
+          B=app/build.gradle
+          cp $B $B.orig
+          # Try 1: Media3 1.7.1 + NextLib (FFmpeg software decoders for video and audio, e.g. HEVC 10-bit)
+          sed -i '/androidx.media3:/d;/media3-ffmpeg-decoder/d' $B
+          sed -i '/^dependencies {/a\    implementation "androidx.media3:media3-exoplayer:1.7.1"\n    implementation "androidx.media3:media3-exoplayer-hls:1.7.1"\n    implementation "androidx.media3:media3-ui:1.7.1"\n    implementation "androidx.media3:media3-database:1.7.1"\n    implementation "androidx.media3:media3-datasource:1.7.1"\n    implementation "io.github.anilbeesetti:nextlib-media3ext:1.7.1-0.9.0"' $B
+          ./gradlew assembleDebug || {
+            echo "Retrying with Media3 1.5.1 and the FFmpeg audio decoder"
+            cp $B.orig $B
+            ./gradlew assembleDebug
+          } || {
+            echo "Retrying without FFmpeg decoder"
+            cp $B.orig $B
+            sed -i '/media3-ffmpeg-decoder/d' $B
+            ./gradlew assembleDebug
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: MoflixBD-apk
