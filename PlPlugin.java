@@ -60,6 +60,9 @@ import androidx.media3.exoplayer.Renderer;
 import androidx.media3.exoplayer.RenderersFactory;
 import androidx.media3.exoplayer.audio.AudioRendererEventListener;
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter;
+import android.media.MediaFormat;
 import androidx.media3.exoplayer.metadata.MetadataOutput;
 import androidx.media3.exoplayer.text.TextOutput;
 import androidx.media3.exoplayer.video.VideoRendererEventListener;
@@ -588,6 +591,56 @@ public class PlPlugin extends Plugin {
     }
   }
 
+  // Some MKV audio tracks have channel count 0 in the container. The phone's AAC decoder then refuses to start.
+  // The real channel count is inside the track's AudioSpecificConfig, so read it from there.
+  private static int ascChannels(Format f) {
+    try {
+      if (f.initializationData == null || f.initializationData.isEmpty()) return 0;
+      byte[] d = f.initializationData.get(0);
+      if (d == null || d.length < 2) return 0;
+      int bit = 0;
+      int ot = bits(d, bit, 5);
+      bit += 5;
+      if (ot == 31) {
+        bit += 6;
+      }
+      int fi = bits(d, bit, 4);
+      bit += 4;
+      if (fi == 15) bit += 24;
+      int cc = bits(d, bit, 4);
+      if (cc >= 1 && cc <= 6) return cc;
+      if (cc == 7) return 8;
+    } catch (Throwable t) { }
+    return 0;
+  }
+
+  private static int bits(byte[] d, int pos, int n) {
+    int v = 0;
+    for (int i = 0; i < n; i++) {
+      int p = pos + i;
+      int by = d[p >> 3] & 255;
+      v = (v << 1) | ((by >> (7 - (p & 7))) & 1);
+    }
+    return v;
+  }
+
+  private static class FixAudio extends MediaCodecAudioRenderer {
+    FixAudio(Context c, MediaCodecSelector sel, boolean fb, Handler eh, AudioRendererEventListener al) {
+      super(c, MediaCodecAdapter.Factory.getDefault(c), sel, fb, eh, al, new DefaultAudioSink.Builder(c).build());
+    }
+
+    protected MediaFormat getMediaFormat(Format format, String codecMimeType, int codecMaxInputSize, float codecOperatingRate) {
+      MediaFormat mf = super.getMediaFormat(format, codecMimeType, codecMaxInputSize, codecOperatingRate);
+      try {
+        if (format.channelCount <= 0) {
+          int ch = ascChannels(format);
+          if (ch > 0) mf.setInteger(MediaFormat.KEY_CHANNEL_COUNT, ch);
+        }
+      } catch (Throwable t) { }
+      return mf;
+    }
+  }
+
   private static boolean isFfmpeg(Renderer r) {
     return r.getClass().getName().contains("Ffmpeg");
   }
@@ -598,7 +651,7 @@ public class PlPlugin extends Plugin {
   }
 
   // HW: no ffmpeg renderer at all. Others: hardware/system audio decoder first, ffmpeg audio only as backup.
-  private RenderersFactory wrapRf(final DefaultRenderersFactory base, final boolean dropFfAudio, final boolean dropAllFf, final boolean ffFirst) {
+  private RenderersFactory wrapRf(final DefaultRenderersFactory base, final boolean dropFfAudio, final boolean dropAllFf, final boolean ffFirst, final MediaCodecSelector msel, final boolean mfb) {
     return new RenderersFactory() {
       @Override
       public Renderer[] createRenderers(Handler eh, VideoRendererEventListener vl, AudioRendererEventListener al, TextOutput to, MetadataOutput mo) {
@@ -607,6 +660,11 @@ public class PlPlugin extends Plugin {
         List<Renderer> ff = new ArrayList<Renderer>();
         for (Renderer r : all) {
           if (dropAllFf && isFfmpeg(r)) continue;
+          if (r.getClass() == MediaCodecAudioRenderer.class) {
+            try {
+              r = new FixAudio(getContext(), msel, mfb, eh, al);
+            } catch (Throwable t) { }
+          }
           if (isFfAudio(r)) {
             if (!dropFfAudio) ff.add(r);
           } else {
@@ -731,7 +789,7 @@ public class PlPlugin extends Plugin {
     base.setExtensionRendererMode(mode)
       .setEnableDecoderFallback(!hwOnly)
       .setMediaCodecSelector(sel);
-    RenderersFactory rf = wrapRf(base, false, hwOnly || noFf, false);
+    RenderersFactory rf = wrapRf(base, false, hwOnly || noFf, false, sel, !hwOnly);
     int mn = Math.max(1000, lBmin);
     int mx = Math.max(mn, lBmax);
     DefaultLoadControl lc = new DefaultLoadControl.Builder()
