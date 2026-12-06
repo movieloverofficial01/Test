@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.media.audiofx.BassBoost;
+import android.media.audiofx.Equalizer;
 import android.media.audiofx.LoudnessEnhancer;
 import android.net.Uri;
 import android.os.Build;
@@ -74,6 +75,8 @@ import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @CapacitorPlugin(
   name = "Pl",
@@ -91,6 +94,19 @@ public class PlPlugin extends Plugin {
   private PlayerView pv;
   private LoudnessEnhancer le;
   private BassBoost bb;
+  private Equalizer eqz;
+  private static final double[] EQF = {60, 230, 910, 3600, 14000};
+  private final Object fxLock = new Object();
+  private final ExecutorService fxExec = Executors.newSingleThreadExecutor(r -> {
+    Thread t = new Thread(r, "pl-fx");
+    t.setDaemon(true);
+    return t;
+  });
+  private int fxGen = 0;
+  private int fxBoost = 100;
+  private int fxBass = 0;
+  private boolean fxEq = false;
+  private final int[] fxB = new int[5];
   private boolean ready = false;
   private String curUri = "";
   private final List<MediaItem.SubtitleConfiguration> subs = new ArrayList<>();
@@ -173,6 +189,12 @@ public class PlPlugin extends Plugin {
     }
 
     @Override
+    public void onAudioSessionIdChanged(int id) {
+      releaseFx();
+      applyFx();
+    }
+
+    @Override
     public void onPlayerError(PlaybackException e) {
       JSObject o = new JSObject();
       o.put("t", "error");
@@ -235,10 +257,18 @@ public class PlPlugin extends Plugin {
 
   private String label(Format f, boolean audio) {
     String s = f.label;
-    if (s == null || s.isEmpty()) {
-      if (f.language != null && !"und".equals(f.language)) {
-        s = new Locale(f.language).getDisplayLanguage();
+    String lang = "";
+    if (f.language != null && !f.language.isEmpty() && !"und".equals(f.language) && !f.language.startsWith("zz")) {
+      try { lang = new Locale(f.language).getDisplayLanguage(Locale.ENGLISH); } catch (Exception e) { }
+      if (lang == null || lang.isEmpty() || lang.equalsIgnoreCase(f.language)) {
+        try { lang = Locale.forLanguageTag(f.language).getDisplayLanguage(Locale.ENGLISH); } catch (Exception e) { }
       }
+      if (lang == null || lang.equalsIgnoreCase(f.language)) lang = "";
+    }
+    if (s == null || s.isEmpty()) {
+      s = lang;
+    } else if (!lang.isEmpty() && !s.toLowerCase(Locale.ROOT).contains(lang.toLowerCase(Locale.ROOT))) {
+      s = s + " - " + lang;
     }
     if (s == null || s.isEmpty()) s = audio ? "Audio" : "Subtitle";
     if (audio) {
@@ -274,14 +304,7 @@ public class PlPlugin extends Plugin {
 
   private void release() {
     handler.removeCallbacks(tick);
-    if (le != null) {
-      try { le.release(); } catch (Exception e) { }
-      le = null;
-    }
-    if (bb != null) {
-      try { bb.release(); } catch (Exception e) { }
-      bb = null;
-    }
+    releaseFx();
     if (player != null) {
       player.removeListener(listener);
       player.release();
@@ -289,6 +312,90 @@ public class PlPlugin extends Plugin {
     }
     ready = false;
     wantPlay = false;
+  }
+
+  private static double gainAt(double hz, int[] g) {
+    if (hz <= EQF[0]) return g[0];
+    if (hz >= EQF[4]) return g[4];
+    for (int i = 0; i < 4; i++) {
+      if (hz <= EQF[i + 1]) {
+        double t = (Math.log(hz) - Math.log(EQF[i])) / (Math.log(EQF[i + 1]) - Math.log(EQF[i]));
+        return g[i] + (g[i + 1] - g[i]) * t;
+      }
+    }
+    return g[4];
+  }
+
+  private void releaseFx() {
+    final LoudnessEnhancer l;
+    final BassBoost b;
+    final Equalizer q;
+    synchronized (fxLock) {
+      l = le;
+      b = bb;
+      q = eqz;
+      le = null;
+      bb = null;
+      eqz = null;
+      fxGen++;
+    }
+    fxExec.execute(new Runnable() {
+      public void run() {
+        try { if (l != null) l.release(); } catch (Exception e) { }
+        try { if (b != null) b.release(); } catch (Exception e) { }
+        try { if (q != null) q.release(); } catch (Exception e) { }
+      }
+    });
+  }
+
+  private void applyFx() {
+    if (player == null) return;
+    final int sid = player.getAudioSessionId();
+    final int boost = fxBoost;
+    final int bass = fxBass;
+    final boolean eq = fxEq;
+    final int[] gb = fxB.clone();
+    final int gen;
+    synchronized (fxLock) { gen = fxGen; }
+    fxExec.execute(new Runnable() {
+      public void run() {
+        synchronized (fxLock) {
+          if (gen != fxGen) return;
+          try {
+            if (boost > 100 || le != null) {
+              if (le == null) le = new LoudnessEnhancer(sid);
+              le.setTargetGain(Math.max(0, boost - 100) * 6);
+              le.setEnabled(boost > 100);
+            }
+          } catch (Exception e) { }
+          try {
+            if (bass > 0) {
+              if (bb == null) bb = new BassBoost(0, sid);
+              bb.setStrength((short) (bass * 10));
+              bb.setEnabled(true);
+            } else if (bb != null) {
+              bb.setEnabled(false);
+            }
+          } catch (Exception e) { }
+          try {
+            if (eq) {
+              if (eqz == null) eqz = new Equalizer(0, sid);
+              short[] r = eqz.getBandLevelRange();
+              short n = eqz.getNumberOfBands();
+              for (short i = 0; i < n; i++) {
+                double hz = eqz.getCenterFreq(i) / 1000.0;
+                int lvl = (int) Math.round(gainAt(hz, gb) * 100);
+                lvl = Math.max(r[0], Math.min(r[1], lvl));
+                eqz.setBandLevel(i, (short) lvl);
+              }
+              eqz.setEnabled(true);
+            } else if (eqz != null) {
+              eqz.setEnabled(false);
+            }
+          } catch (Exception e) { }
+        }
+      }
+    });
   }
 
   private DefaultRenderersFactory newRf() {
@@ -845,7 +952,7 @@ public class PlPlugin extends Plugin {
   @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 5);
+    o.put("v", 6);
     call.resolve(o);
   }
 
@@ -936,26 +1043,16 @@ public class PlPlugin extends Plugin {
 
   @PluginMethod
   public void fx(PluginCall call) {
-    final int boost = call.getInt("boost", 100);
-    final int bass = call.getInt("bass", 0);
-    ui(() -> {
-      if (player == null) return;
-      try {
-        int sid = player.getAudioSessionId();
-        if (le == null) le = new LoudnessEnhancer(sid);
-        le.setTargetGain(Math.max(0, boost - 100) * 6);
-        le.setEnabled(boost > 100);
-      } catch (Exception e) { }
-      try {
-        if (bass > 0) {
-          if (bb == null) bb = new BassBoost(0, player.getAudioSessionId());
-          bb.setStrength((short) (bass * 10));
-          bb.setEnabled(true);
-        } else if (bb != null) {
-          bb.setEnabled(false);
-        }
-      } catch (Exception e) { }
-    });
+    fxBoost = call.getInt("boost", 100);
+    fxBass = call.getInt("bass", 0);
+    fxEq = Boolean.TRUE.equals(call.getBoolean("eq", false));
+    try {
+      JSArray a = call.getArray("b");
+      if (a != null) {
+        for (int i = 0; i < 5 && i < a.length(); i++) fxB[i] = a.getInt(i);
+      }
+    } catch (Exception e) { }
+    ui(() -> applyFx());
     call.resolve();
   }
 
