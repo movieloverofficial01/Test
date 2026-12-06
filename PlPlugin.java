@@ -54,6 +54,7 @@ import androidx.media3.datasource.cache.SimpleCache;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.Renderer;
 import androidx.media3.exoplayer.RenderersFactory;
@@ -68,7 +69,9 @@ import androidx.media3.datasource.TransferListener;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
@@ -160,6 +163,11 @@ public class PlPlugin extends Plugin {
   private final Runnable tick = new Runnable() {
     public void run() {
       if (player == null) return;
+      if (player.isPlaying()) {
+        long cp = player.getCurrentPosition();
+        goodPos = cp;
+        if (heal > 0 && cp - healBase > 20000) heal = 0;
+      }
       notifyListeners("pl", snap("time"));
       handler.postDelayed(this, 400);
     }
@@ -172,6 +180,13 @@ public class PlPlugin extends Plugin {
         ready = true;
         notifyListeners("pl", snap("ready"));
       } else if (s == Player.STATE_ENDED) {
+        long d = player == null ? C.TIME_UNSET : player.getDuration();
+        long p = player == null ? 0 : player.getCurrentPosition();
+        if (player != null && d != C.TIME_UNSET && d > 0 && p < d - 15000 && heal < 2) {
+          long at = (seekTarget > 0 && System.currentTimeMillis() - seekAt < 20000) ? seekTarget : Math.max(goodPos, p);
+          healAt(at);
+          return;
+        }
         notifyListeners("pl", snap("ended"));
       } else {
         notifyListeners("pl", snap("state"));
@@ -195,6 +210,7 @@ public class PlPlugin extends Plugin {
 
     @Override
     public void onTracksChanged(Tracks t) {
+      skipBad(t);
       notifyListeners("pl", snap("tracks"));
     }
 
@@ -212,22 +228,20 @@ public class PlPlugin extends Plugin {
     @Override
     public void onPlayerError(PlaybackException e) {
       String em = String.valueOf(e.getMessage());
-      if (!ffRetried && player != null && em.contains("FfmpegAudio") && !"HW".equals(lDec)) {
-        ffRetried = true;
-        final long rpos = player.getCurrentPosition();
-        final boolean rpw = player.getPlayWhenReady();
-        handler.post(new Runnable() {
-          public void run() {
-            try {
-              startPlayer(true, rpos, rpw, true);
-            } catch (Exception x) {
-              JSObject eo = new JSObject();
-              eo.put("t", "error");
-              eo.put("msg", String.valueOf(x.getMessage()));
-              notifyListeners("pl", eo);
-            }
-          }
-        });
+      if (player != null && em.contains("AudioRenderer") && (aStage < 2 || skips < 4)) {
+        Format rfm = (e instanceof ExoPlaybackException) ? ((ExoPlaybackException) e).rendererFormat : null;
+        if (aStage == 0 && !"HW".equals(lDec)) {
+          aStage = 1;
+        } else {
+          aStage = 2;
+          skips++;
+          if (rfm != null && rfm.id != null) bad.add(rfm.id);
+        }
+        restartAt(player.getCurrentPosition());
+        return;
+      }
+      if (player != null && heal < 2 && e.errorCode >= 2000 && e.errorCode < 4000) {
+        healAt(player.getCurrentPosition());
         return;
       }
       JSObject o = new JSObject();
@@ -470,7 +484,15 @@ public class PlPlugin extends Plugin {
   private int lMaxh = 0;
   private int lVmb = 512;
   private String lDec = "HW+";
-  private boolean ffRetried = false;
+  private int aStage = 0;
+  private int skips = 0;
+  private int heal = 0;
+  private long healBase = 0;
+  private boolean noCache = false;
+  private long seekTarget = -1;
+  private long seekAt = 0;
+  private long goodPos = 0;
+  private final Set<String> bad = new HashSet<String>();
   private static final Map<String, Long> lenCache = new ConcurrentHashMap<String, Long>();
 
   // Some servers answer with no Content-Length (chunked). Then the file looks unseekable
@@ -562,7 +584,7 @@ public class PlPlugin extends Plugin {
   }
 
   // HW: no ffmpeg renderer at all. Others: hardware/system audio decoder first, ffmpeg audio only as backup.
-  private RenderersFactory wrapRf(final DefaultRenderersFactory base, final boolean dropFfAudio, final boolean dropAllFf) {
+  private RenderersFactory wrapRf(final DefaultRenderersFactory base, final boolean dropFfAudio, final boolean dropAllFf, final boolean ffFirst) {
     return new RenderersFactory() {
       @Override
       public Renderer[] createRenderers(Handler eh, VideoRendererEventListener vl, AudioRendererEventListener al, TextOutput to, MetadataOutput mo) {
@@ -579,15 +601,70 @@ public class PlPlugin extends Plugin {
         }
         int at = -1;
         for (int i = 0; i < head.size(); i++) {
-          if (head.get(i) instanceof MediaCodecAudioRenderer) at = i;
+          if (head.get(i) instanceof MediaCodecAudioRenderer) {
+            if (ffFirst) { at = i - 1; break; }
+            at = i;
+          }
         }
-        head.addAll(at < 0 ? head.size() : at + 1, ff);
+        head.addAll(ffFirst ? Math.max(0, at + 1) : (at < 0 ? head.size() : at + 1), ff);
         return head.toArray(new Renderer[0]);
       }
     };
   }
 
-  private void startPlayer(boolean noFfAudio, long startMs, boolean pw, boolean keepSubs) throws Exception {
+  private void restartAt(long pos) {
+    final long p = pos;
+    final boolean pw = player != null && player.getPlayWhenReady();
+    handler.post(new Runnable() {
+      public void run() {
+        try {
+          startPlayer(aStage, p, pw, true);
+        } catch (Exception x) {
+          JSObject eo = new JSObject();
+          eo.put("t", "error");
+          eo.put("msg", String.valueOf(x.getMessage()));
+          notifyListeners("pl", eo);
+        }
+      }
+    });
+  }
+
+  // Source error or stream that ended too early: reopen at the same spot (2nd try without the video cache).
+  private void healAt(long pos) {
+    heal++;
+    healBase = pos;
+    if (heal >= 2) noCache = true;
+    restartAt(pos);
+  }
+
+  // If the chosen audio track cannot be decoded, play another one instead of failing.
+  private void skipBad(Tracks t) {
+    if (bad.isEmpty() || player == null) return;
+    boolean needs = false;
+    for (Tracks.Group g : t.getGroups()) {
+      if (g.getType() != C.TRACK_TYPE_AUDIO) continue;
+      for (int i = 0; i < g.length; i++) {
+        Format f = g.getTrackFormat(i);
+        if (g.isTrackSelected(i) && f.id != null && bad.contains(f.id)) needs = true;
+      }
+    }
+    if (!needs) return;
+    for (Tracks.Group g : t.getGroups()) {
+      if (g.getType() != C.TRACK_TYPE_AUDIO) continue;
+      for (int i = 0; i < g.length; i++) {
+        Format f = g.getTrackFormat(i);
+        if ((f.id == null || !bad.contains(f.id)) && g.isTrackSupported(i)) {
+          player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+            .setOverrideForType(new TrackSelectionOverride(g.getMediaTrackGroup(), i)).build());
+          return;
+        }
+      }
+    }
+    player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+      .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build());
+  }
+
+  private void startPlayer(int stage, long startMs, boolean pw, boolean keepSubs) throws Exception {
     final String url = lUrl;
     final String dec = lDec;
     ensureView();
@@ -628,14 +705,14 @@ public class PlPlugin extends Plugin {
     base.setExtensionRendererMode(mode)
       .setEnableDecoderFallback(!hwOnly)
       .setMediaCodecSelector(sel);
-    RenderersFactory rf = wrapRf(base, noFfAudio, hwOnly);
+    RenderersFactory rf = wrapRf(base, false, hwOnly, stage == 1);
     int mn = Math.max(1000, lBmin);
     int mx = Math.max(mn, lBmax);
     DefaultLoadControl lc = new DefaultLoadControl.Builder()
       .setBufferDurationsMs(mn, mx, Math.min(2500, mn), Math.min(5000, mn))
       .build();
     DefaultMediaSourceFactory msf = new DefaultMediaSourceFactory(lf);
-    if (url.startsWith("http") && lVmb > 0) {
+    if (!noCache && url.startsWith("http") && lVmb > 0) {
       try {
         CacheDataSource.Factory cf = new CacheDataSource.Factory()
           .setCache(cache(lVmb * 1048576L))
@@ -692,8 +769,14 @@ public class PlPlugin extends Plugin {
           lMaxh = maxh;
           lDec = dec;
           lVmb = vmb;
-          ffRetried = false;
-          startPlayer(false, 0, true, false);
+          aStage = 0;
+          skips = 0;
+          heal = 0;
+          noCache = false;
+          seekTarget = -1;
+          goodPos = 0;
+          bad.clear();
+          startPlayer(0, 0, true, false);
           call.resolve();
         } catch (Exception e) {
           call.reject(String.valueOf(e.getMessage()));
@@ -743,6 +826,8 @@ public class PlPlugin extends Plugin {
   @PluginMethod
   public void seek(PluginCall call) {
     final double ms = call.getDouble("ms", 0.0);
+    seekTarget = (long) ms;
+    seekAt = System.currentTimeMillis();
     ui(() -> {
       if (player != null) player.seekTo((long) ms);
     });
@@ -1191,7 +1276,12 @@ public class PlPlugin extends Plugin {
   @PluginMethod
   public void audio(PluginCall call) {
     final int idx = call.getInt("i", 0);
-    ui(() -> select(C.TRACK_TYPE_AUDIO, idx));
+    ui(() -> {
+      if (player != null) {
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false).build());
+      }
+      select(C.TRACK_TYPE_AUDIO, idx);
+    });
     call.resolve();
   }
 
