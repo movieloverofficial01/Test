@@ -233,7 +233,7 @@ public class PlPlugin extends Plugin {
       String em = String.valueOf(e.getMessage());
       String low = chain(e).toLowerCase(Locale.ROOT);
       boolean src = e.errorCode >= 2000 && e.errorCode < 4000;
-      boolean hw = "HW".equals(lDec);
+      boolean hw = "HW".equals(effDec());
       if (player != null && em.contains("AudioRenderer") && skips < 4) {
         Format rfm = (e instanceof ExoPlaybackException) ? ((ExoPlaybackException) e).rendererFormat : null;
         aStage = 2;
@@ -241,6 +241,15 @@ public class PlPlugin extends Plugin {
         if (rfm != null && rfm.id != null) bad.add(rfm.id);
         restartAt(player.getCurrentPosition());
         return;
+      }
+      if (player != null && !decTried && e.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED) {
+        Format vf = (e instanceof ExoPlaybackException) ? ((ExoPlaybackException) e).rendererFormat : null;
+        if (vf != null && vf.sampleMimeType != null && vf.sampleMimeType.startsWith("video/")) {
+          decTried = true;
+          decFix = "SW".equals(effDec()) ? "HW+" : "SW";
+          restartAt(player.getCurrentPosition());
+          return;
+        }
       }
       boolean rt = e.errorCode == PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK;
       if (player != null && !src && !hw && !noFf && (rt || low.contains("ffmpeg") || low.contains("nextlib"))) {
@@ -500,6 +509,8 @@ public class PlPlugin extends Plugin {
   private int lVmb = 512;
   private String lDec = "HW+";
   private int aStage = 0;
+  private String decFix = null;
+  private boolean decTried = false;
   private boolean noFf = false;
   private boolean noAudio = false;
   private int skips = 0;
@@ -731,10 +742,14 @@ public class PlPlugin extends Plugin {
     return b.toString();
   }
 
+  private String effDec() {
+    return decFix != null ? decFix : lDec;
+  }
+
   private void restartAt(long pos) {
     final long p = pos;
     final boolean pw = player != null && player.getPlayWhenReady();
-    handler.post(new Runnable() {
+    handler.postDelayed(new Runnable() {
       public void run() {
         try {
           startPlayer(aStage, p, pw, true);
@@ -745,7 +760,7 @@ public class PlPlugin extends Plugin {
           notifyListeners("pl", eo);
         }
       }
-    });
+    }, 350);
   }
 
   // Source error or stream that ended too early: reopen at the same spot (2nd try without the video cache).
@@ -785,9 +800,10 @@ public class PlPlugin extends Plugin {
 
   private void startPlayer(int stage, long startMs, boolean pw, boolean keepSubs) throws Exception {
     final String url = lUrl;
-    final String dec = lDec;
+    final String dec = effDec();
     ensureView();
     release();
+    pv.setPlayer(null);
     DefaultHttpDataSource.Factory hf = new DefaultHttpDataSource.Factory()
       .setAllowCrossProtocolRedirects(true)
       .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
@@ -892,6 +908,8 @@ public class PlPlugin extends Plugin {
           lDec = dec;
           lVmb = vmb;
           aStage = 0;
+          decFix = null;
+          decTried = false;
           noFf = false;
           noAudio = false;
           skips = 0;
