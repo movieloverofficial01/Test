@@ -63,6 +63,7 @@ import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter;
 import android.media.MediaFormat;
+import java.nio.ByteBuffer;
 import androidx.media3.exoplayer.metadata.MetadataOutput;
 import androidx.media3.exoplayer.text.TextOutput;
 import androidx.media3.exoplayer.video.VideoRendererEventListener;
@@ -660,6 +661,36 @@ public class PlPlugin extends Plugin {
     return 2;
   }
 
+  // Plain 2-byte AAC header (object type, sample rate, channel layout) that every decoder understands.
+  private static byte[] cleanAsc(Format f, int ch) {
+    try {
+      byte[] d = f.initializationData.get(0);
+      int ot = bits(d, 0, 5);
+      if (ot == 31) return null;
+      int fi = bits(d, 5, 4);
+      int[] rates = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
+      if (fi >= 13) {
+        fi = -1;
+        for (int i = 0; i < rates.length; i++) if (rates[i] == f.sampleRate) fi = i;
+        if (fi < 0) return null;
+      }
+      int cfg = ch == 8 ? 7 : ch;
+      if (cfg < 1 || cfg > 7) return null;
+      int o = (ot >= 1 && ot <= 4) ? ot : 2;
+      int v = (o << 11) | (fi << 7) | (cfg << 3);
+      return new byte[] {(byte) (v >> 8), (byte) v};
+    } catch (Throwable t) {
+      return null;
+    }
+  }
+
+  private long safePos(long p) {
+    long now = System.currentTimeMillis();
+    if (seekTarget > 0 && now - seekAt < 15000 && p < seekTarget) return seekTarget;
+    if (p < 2000 && goodPos > 10000) return goodPos;
+    return p;
+  }
+
   private static int bits(byte[] d, int pos, int n) {
     int v = 0;
     for (int i = 0; i < n; i++) {
@@ -678,9 +709,13 @@ public class PlPlugin extends Plugin {
     protected MediaFormat getMediaFormat(Format format, String codecMimeType, int codecMaxInputSize, float codecOperatingRate) {
       MediaFormat mf = super.getMediaFormat(format, codecMimeType, codecMaxInputSize, codecOperatingRate);
       try {
-        if (format.channelCount <= 0) {
+        if (format.channelCount <= 0 && "audio/mp4a-latm".equals(format.sampleMimeType)) {
           int ch = ascChannels(format);
-          if (ch > 0) mf.setInteger(MediaFormat.KEY_CHANNEL_COUNT, ch);
+          if (ch > 0) {
+            mf.setInteger(MediaFormat.KEY_CHANNEL_COUNT, ch);
+            byte[] a = cleanAsc(format, ch);
+            if (a != null) mf.setByteBuffer("csd-0", ByteBuffer.wrap(a));
+          }
         }
       } catch (Throwable t) { }
       return mf;
@@ -747,7 +782,7 @@ public class PlPlugin extends Plugin {
   }
 
   private void restartAt(long pos) {
-    final long p = pos;
+    final long p = safePos(pos);
     final boolean pw = player != null && player.getPlayWhenReady();
     handler.postDelayed(new Runnable() {
       public void run() {
