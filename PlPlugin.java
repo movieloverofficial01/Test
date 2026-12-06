@@ -55,6 +55,21 @@ import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.Renderer;
+import androidx.media3.exoplayer.RenderersFactory;
+import androidx.media3.exoplayer.audio.AudioRendererEventListener;
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer;
+import androidx.media3.exoplayer.metadata.MetadataOutput;
+import androidx.media3.exoplayer.text.TextOutput;
+import androidx.media3.exoplayer.video.VideoRendererEventListener;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.TransferListener;
+import java.io.IOException;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
@@ -196,6 +211,25 @@ public class PlPlugin extends Plugin {
 
     @Override
     public void onPlayerError(PlaybackException e) {
+      String em = String.valueOf(e.getMessage());
+      if (!ffRetried && player != null && em.contains("FfmpegAudio") && !"HW".equals(lDec)) {
+        ffRetried = true;
+        final long rpos = player.getCurrentPosition();
+        final boolean rpw = player.getPlayWhenReady();
+        handler.post(new Runnable() {
+          public void run() {
+            try {
+              startPlayer(true, rpos, rpw, true);
+            } catch (Exception x) {
+              JSObject eo = new JSObject();
+              eo.put("t", "error");
+              eo.put("msg", String.valueOf(x.getMessage()));
+              notifyListeners("pl", eo);
+            }
+          }
+        });
+        return;
+      }
       JSObject o = new JSObject();
       o.put("t", "error");
       o.put("msg", String.valueOf(e.getMessage()) + " (" + e.getErrorCodeName() + ")");
@@ -429,6 +463,216 @@ public class PlPlugin extends Plugin {
     }
   }
 
+  private String lUrl = "";
+  private double lSpeed = 1.0;
+  private int lBmin = 15000;
+  private int lBmax = 50000;
+  private int lMaxh = 0;
+  private int lVmb = 512;
+  private String lDec = "HW+";
+  private boolean ffRetried = false;
+  private static final Map<String, Long> lenCache = new ConcurrentHashMap<String, Long>();
+
+  // Some servers answer with no Content-Length (chunked). Then the file looks unseekable
+  // and every seek jumps back to 0:00. Ask the server for the real size once and report it.
+  private static class LenSource implements DataSource {
+    private final DataSource d;
+
+    LenSource(DataSource d) {
+      this.d = d;
+    }
+
+    @Override
+    public void addTransferListener(TransferListener l) {
+      d.addTransferListener(l);
+    }
+
+    @Override
+    public long open(DataSpec spec) throws IOException {
+      long n = d.open(spec);
+      if (n == C.LENGTH_UNSET && spec.length == C.LENGTH_UNSET) {
+        String sc = spec.uri.getScheme();
+        if ("http".equals(sc) || "https".equals(sc)) {
+          long tot = probe(spec.uri.toString());
+          if (tot > spec.position) n = tot - spec.position;
+        }
+      }
+      return n;
+    }
+
+    private static long probe(String u) {
+      Long c = lenCache.get(u);
+      if (c != null) return c;
+      long tot = 0;
+      HttpURLConnection h = null;
+      try {
+        h = (HttpURLConnection) new URL(u).openConnection();
+        h.setConnectTimeout(8000);
+        h.setReadTimeout(8000);
+        h.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
+        h.setRequestProperty("Range", "bytes=0-0");
+        h.setRequestProperty("Accept-Encoding", "identity");
+        int code = h.getResponseCode();
+        String cr = h.getHeaderField("Content-Range");
+        if (code == 206 && cr != null && cr.indexOf('/') > 0) {
+          tot = Long.parseLong(cr.substring(cr.indexOf('/') + 1).trim());
+        } else if (code == 200) {
+          tot = h.getContentLengthLong();
+        }
+      } catch (Throwable t) {
+        tot = 0;
+      } finally {
+        if (h != null) {
+          try { h.disconnect(); } catch (Throwable t) { }
+        }
+      }
+      if (tot < 0) tot = 0;
+      lenCache.put(u, tot);
+      return tot;
+    }
+
+    @Override
+    public int read(byte[] b, int off, int len) throws IOException {
+      return d.read(b, off, len);
+    }
+
+    @Override
+    public Uri getUri() {
+      return d.getUri();
+    }
+
+    @Override
+    public Map<String, List<String>> getResponseHeaders() {
+      return d.getResponseHeaders();
+    }
+
+    @Override
+    public void close() throws IOException {
+      d.close();
+    }
+  }
+
+  private static boolean isFfmpeg(Renderer r) {
+    return r.getClass().getName().contains("Ffmpeg");
+  }
+
+  private static boolean isFfAudio(Renderer r) {
+    String n = r.getClass().getName();
+    return n.contains("Ffmpeg") && n.contains("Audio");
+  }
+
+  // HW: no ffmpeg renderer at all. Others: hardware/system audio decoder first, ffmpeg audio only as backup.
+  private RenderersFactory wrapRf(final DefaultRenderersFactory base, final boolean dropFfAudio, final boolean dropAllFf) {
+    return new RenderersFactory() {
+      @Override
+      public Renderer[] createRenderers(Handler eh, VideoRendererEventListener vl, AudioRendererEventListener al, TextOutput to, MetadataOutput mo) {
+        Renderer[] all = base.createRenderers(eh, vl, al, to, mo);
+        List<Renderer> head = new ArrayList<Renderer>();
+        List<Renderer> ff = new ArrayList<Renderer>();
+        for (Renderer r : all) {
+          if (dropAllFf && isFfmpeg(r)) continue;
+          if (isFfAudio(r)) {
+            if (!dropFfAudio) ff.add(r);
+          } else {
+            head.add(r);
+          }
+        }
+        int at = -1;
+        for (int i = 0; i < head.size(); i++) {
+          if (head.get(i) instanceof MediaCodecAudioRenderer) at = i;
+        }
+        head.addAll(at < 0 ? head.size() : at + 1, ff);
+        return head.toArray(new Renderer[0]);
+      }
+    };
+  }
+
+  private void startPlayer(boolean noFfAudio, long startMs, boolean pw, boolean keepSubs) throws Exception {
+    final String url = lUrl;
+    final String dec = lDec;
+    ensureView();
+    release();
+    DefaultHttpDataSource.Factory hf = new DefaultHttpDataSource.Factory()
+      .setAllowCrossProtocolRedirects(true)
+      .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
+    final DefaultDataSource.Factory df = new DefaultDataSource.Factory(getContext(), hf);
+    final DataSource.Factory lf = new DataSource.Factory() {
+      @Override
+      public DataSource createDataSource() {
+        return new LenSource(df.createDataSource());
+      }
+    };
+    int mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON;
+    if ("HW".equals(dec)) mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF;
+    else if ("SW".equals(dec)) mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER;
+    MediaCodecSelector sel = new MediaCodecSelector() {
+      @Override
+      public List<MediaCodecInfo> getDecoderInfos(String mime, boolean secure, boolean tunneling) throws MediaCodecUtil.DecoderQueryException {
+        List<MediaCodecInfo> all = new ArrayList<MediaCodecInfo>(MediaCodecUtil.getDecoderInfos(mime, secure, tunneling));
+        if ("HW".equals(dec)) {
+          List<MediaCodecInfo> hw = new ArrayList<MediaCodecInfo>();
+          for (MediaCodecInfo i : all) if (i.hardwareAccelerated && !i.softwareOnly) hw.add(i);
+          return hw.isEmpty() ? all : hw;
+        }
+        if ("SW".equals(dec)) {
+          List<MediaCodecInfo> out = new ArrayList<MediaCodecInfo>();
+          for (MediaCodecInfo i : all) if (i.softwareOnly) out.add(i);
+          for (MediaCodecInfo i : all) if (!i.softwareOnly) out.add(i);
+          return out;
+        }
+        return all;
+      }
+    };
+    boolean hwOnly = "HW".equals(dec);
+    DefaultRenderersFactory base = hwOnly ? new DefaultRenderersFactory(getContext()) : newRf();
+    base.setExtensionRendererMode(mode)
+      .setEnableDecoderFallback(!hwOnly)
+      .setMediaCodecSelector(sel);
+    RenderersFactory rf = wrapRf(base, noFfAudio, hwOnly);
+    int mn = Math.max(1000, lBmin);
+    int mx = Math.max(mn, lBmax);
+    DefaultLoadControl lc = new DefaultLoadControl.Builder()
+      .setBufferDurationsMs(mn, mx, Math.min(2500, mn), Math.min(5000, mn))
+      .build();
+    DefaultMediaSourceFactory msf = new DefaultMediaSourceFactory(lf);
+    if (url.startsWith("http") && lVmb > 0) {
+      try {
+        CacheDataSource.Factory cf = new CacheDataSource.Factory()
+          .setCache(cache(lVmb * 1048576L))
+          .setUpstreamDataSourceFactory(lf)
+          .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
+        msf = new DefaultMediaSourceFactory(cf);
+      } catch (Exception e) { }
+    }
+    curUri = url;
+    if (!keepSubs) subs.clear();
+    player = new ExoPlayer.Builder(getContext(), rf)
+      .setMediaSourceFactory(msf)
+      .setLoadControl(lc)
+      .build();
+    applyWake();
+    player.addListener(listener);
+    pv.setPlayer(player);
+    pv.setScaleX(1f);
+    pv.setScaleY(1f);
+    applyMax(lMaxh);
+    MediaItem item;
+    if (keepSubs && !subs.isEmpty()) {
+      item = new MediaItem.Builder().setUri(Uri.parse(url)).setSubtitleConfigurations(subs).build();
+    } else {
+      item = MediaItem.fromUri(Uri.parse(url));
+    }
+    if (startMs > 0) player.setMediaItem(item, startMs);
+    else player.setMediaItem(item);
+    player.setPlaybackSpeed((float) lSpeed);
+    player.prepare();
+    player.setPlayWhenReady(pw);
+    wantPlay = pw;
+    pv.setVisibility(View.VISIBLE);
+    getBridge().getWebView().setBackgroundColor(Color.TRANSPARENT);
+    handler.post(tick);
+  }
+
   @PluginMethod
   public void open(final PluginCall call) {
     final String url = call.getString("url");
@@ -441,72 +685,15 @@ public class PlPlugin extends Plugin {
     ui(new Runnable() {
       public void run() {
         try {
-          ensureView();
-          release();
-          DefaultHttpDataSource.Factory hf = new DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
-            .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
-          DefaultDataSource.Factory df = new DefaultDataSource.Factory(getContext(), hf);
-          int mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON;
-          if ("HW".equals(dec)) mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF;
-          else if ("SW".equals(dec)) mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER;
-          MediaCodecSelector sel = new MediaCodecSelector() {
-            @Override
-            public List<MediaCodecInfo> getDecoderInfos(String mime, boolean secure, boolean tunneling) throws MediaCodecUtil.DecoderQueryException {
-              List<MediaCodecInfo> all = new ArrayList<MediaCodecInfo>(MediaCodecUtil.getDecoderInfos(mime, secure, tunneling));
-              if ("HW".equals(dec)) {
-                List<MediaCodecInfo> hw = new ArrayList<MediaCodecInfo>();
-                for (MediaCodecInfo i : all) if (i.hardwareAccelerated && !i.softwareOnly) hw.add(i);
-                return hw.isEmpty() ? all : hw;
-              }
-              if ("SW".equals(dec)) {
-                List<MediaCodecInfo> out = new ArrayList<MediaCodecInfo>();
-                for (MediaCodecInfo i : all) if (i.softwareOnly) out.add(i);
-                for (MediaCodecInfo i : all) if (!i.softwareOnly) out.add(i);
-                return out;
-              }
-              return all;
-            }
-          };
-          DefaultRenderersFactory rf = newRf()
-            .setExtensionRendererMode(mode)
-            .setEnableDecoderFallback(!"HW".equals(dec))
-            .setMediaCodecSelector(sel);
-          int mn = Math.max(1000, bmin);
-          int mx = Math.max(mn, bmax);
-          DefaultLoadControl lc = new DefaultLoadControl.Builder()
-            .setBufferDurationsMs(mn, mx, Math.min(2500, mn), Math.min(5000, mn))
-            .build();
-          DefaultMediaSourceFactory msf = new DefaultMediaSourceFactory(df);
-          if (url.startsWith("http") && vmb > 0) {
-            try {
-              CacheDataSource.Factory cf = new CacheDataSource.Factory()
-                .setCache(cache(vmb * 1048576L))
-                .setUpstreamDataSourceFactory(df)
-                .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR);
-              msf = new DefaultMediaSourceFactory(cf);
-            } catch (Exception e) { }
-          }
-          curUri = url;
-          subs.clear();
-          player = new ExoPlayer.Builder(getContext(), rf)
-            .setMediaSourceFactory(msf)
-            .setLoadControl(lc)
-            .build();
-          applyWake();
-          player.addListener(listener);
-          pv.setPlayer(player);
-          pv.setScaleX(1f);
-          pv.setScaleY(1f);
-          applyMax(maxh);
-          player.setMediaItem(MediaItem.fromUri(Uri.parse(url)));
-          player.setPlaybackSpeed((float) speed);
-          player.prepare();
-          player.setPlayWhenReady(true);
-          wantPlay = true;
-          pv.setVisibility(View.VISIBLE);
-          getBridge().getWebView().setBackgroundColor(Color.TRANSPARENT);
-          handler.post(tick);
+          lUrl = url;
+          lSpeed = speed;
+          lBmin = bmin;
+          lBmax = bmax;
+          lMaxh = maxh;
+          lDec = dec;
+          lVmb = vmb;
+          ffRetried = false;
+          startPlayer(false, 0, true, false);
           call.resolve();
         } catch (Exception e) {
           call.reject(String.valueOf(e.getMessage()));
