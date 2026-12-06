@@ -595,9 +595,9 @@ public class PlPlugin extends Plugin {
   // The real channel count is inside the track's AudioSpecificConfig, so read it from there.
   private static int ascChannels(Format f) {
     try {
-      if (f.initializationData == null || f.initializationData.isEmpty()) return 0;
+      if (f.initializationData == null || f.initializationData.isEmpty()) return 2;
       byte[] d = f.initializationData.get(0);
-      if (d == null || d.length < 2) return 0;
+      if (d == null || d.length < 2) return 2;
       int bit = 0;
       int ot = bits(d, bit, 5);
       bit += 5;
@@ -608,10 +608,45 @@ public class PlPlugin extends Plugin {
       bit += 4;
       if (fi == 15) bit += 24;
       int cc = bits(d, bit, 4);
+      bit += 4;
       if (cc >= 1 && cc <= 6) return cc;
       if (cc == 7) return 8;
+      if (cc != 0) return 2;
+      // channel config 0: the layout is written inside the header as a Program Config Element
+      bit += 1;
+      if (bits(d, bit, 1) == 1) bit += 14;
+      bit += 1;
+      bit += 1;
+      bit += 4 + 2 + 4;
+      int nf = bits(d, bit, 4);
+      bit += 4;
+      int ns = bits(d, bit, 4);
+      bit += 4;
+      int nb = bits(d, bit, 4);
+      bit += 4;
+      int nl = bits(d, bit, 2);
+      bit += 2;
+      int na = bits(d, bit, 3);
+      bit += 3;
+      int nc = bits(d, bit, 4);
+      bit += 4;
+      if (bits(d, bit, 1) == 1) bit += 4;
+      bit += 1;
+      if (bits(d, bit, 1) == 1) bit += 4;
+      bit += 1;
+      if (bits(d, bit, 1) == 1) bit += 3;
+      bit += 1;
+      int ch = 0;
+      int n = nf + ns + nb;
+      for (int i = 0; i < n; i++) {
+        if (bits(d, bit, 1) == 1) ch += 2;
+        else ch += 1;
+        bit += 5;
+      }
+      ch += nl;
+      if (ch > 0 && ch <= 8) return ch;
     } catch (Throwable t) { }
-    return 0;
+    return 2;
   }
 
   private static int bits(byte[] d, int pos, int n) {
