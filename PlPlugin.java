@@ -228,25 +228,37 @@ public class PlPlugin extends Plugin {
     @Override
     public void onPlayerError(PlaybackException e) {
       String em = String.valueOf(e.getMessage());
-      if (player != null && em.contains("AudioRenderer") && (aStage < 2 || skips < 4)) {
+      String low = chain(e).toLowerCase(Locale.ROOT);
+      boolean src = e.errorCode >= 2000 && e.errorCode < 4000;
+      boolean hw = "HW".equals(lDec);
+      if (player != null && em.contains("AudioRenderer") && skips < 4) {
         Format rfm = (e instanceof ExoPlaybackException) ? ((ExoPlaybackException) e).rendererFormat : null;
-        if (aStage == 0 && !"HW".equals(lDec)) {
-          aStage = 1;
-        } else {
-          aStage = 2;
-          skips++;
-          if (rfm != null && rfm.id != null) bad.add(rfm.id);
-        }
+        aStage = 2;
+        skips++;
+        if (rfm != null && rfm.id != null) bad.add(rfm.id);
         restartAt(player.getCurrentPosition());
         return;
       }
-      if (player != null && heal < 2 && e.errorCode >= 2000 && e.errorCode < 4000) {
+      boolean rt = e.errorCode == PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK;
+      if (player != null && !src && !hw && !noFf && (rt || low.contains("ffmpeg") || low.contains("nextlib"))) {
+        noFf = true;
+        restartAt(player.getCurrentPosition());
+        return;
+      }
+      if (player != null && !src && !noAudio && (rt || low.contains("audio")) && (hw || noFf)) {
+        noAudio = true;
+        restartAt(player.getCurrentPosition());
+        return;
+      }
+      if (player != null && heal < 2 && src) {
         healAt(player.getCurrentPosition());
         return;
       }
       JSObject o = new JSObject();
       o.put("t", "error");
-      o.put("msg", String.valueOf(e.getMessage()) + " (" + e.getErrorCodeName() + ")");
+      Throwable rc = e.getCause();
+      String cs = rc == null ? "" : " [" + rc.getClass().getSimpleName() + ": " + rc.getMessage() + "]";
+      o.put("msg", String.valueOf(e.getMessage()) + " (" + e.getErrorCodeName() + ")" + cs);
       notifyListeners("pl", o);
     }
   };
@@ -485,6 +497,8 @@ public class PlPlugin extends Plugin {
   private int lVmb = 512;
   private String lDec = "HW+";
   private int aStage = 0;
+  private boolean noFf = false;
+  private boolean noAudio = false;
   private int skips = 0;
   private int heal = 0;
   private long healBase = 0;
@@ -612,6 +626,18 @@ public class PlPlugin extends Plugin {
     };
   }
 
+  private static String chain(Throwable t) {
+    StringBuilder b = new StringBuilder();
+    int n = 0;
+    while (t != null && n++ < 6) {
+      b.append(t.getClass().getName()).append(' ').append(t.getMessage()).append(' ');
+      StackTraceElement[] st = t.getStackTrace();
+      for (int i = 0; i < st.length && i < 8; i++) b.append(st[i].getClassName()).append(' ');
+      t = t.getCause();
+    }
+    return b.toString();
+  }
+
   private void restartAt(long pos) {
     final long p = pos;
     final boolean pw = player != null && player.getPlayWhenReady();
@@ -705,7 +731,7 @@ public class PlPlugin extends Plugin {
     base.setExtensionRendererMode(mode)
       .setEnableDecoderFallback(!hwOnly)
       .setMediaCodecSelector(sel);
-    RenderersFactory rf = wrapRf(base, false, hwOnly, stage == 1);
+    RenderersFactory rf = wrapRf(base, false, hwOnly || noFf, false);
     int mn = Math.max(1000, lBmin);
     int mx = Math.max(mn, lBmax);
     DefaultLoadControl lc = new DefaultLoadControl.Builder()
@@ -733,6 +759,9 @@ public class PlPlugin extends Plugin {
     pv.setScaleX(1f);
     pv.setScaleY(1f);
     applyMax(lMaxh);
+    if (noAudio) {
+      player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, true).build());
+    }
     MediaItem item;
     if (keepSubs && !subs.isEmpty()) {
       item = new MediaItem.Builder().setUri(Uri.parse(url)).setSubtitleConfigurations(subs).build();
@@ -770,6 +799,8 @@ public class PlPlugin extends Plugin {
           lDec = dec;
           lVmb = vmb;
           aStage = 0;
+          noFf = false;
+          noAudio = false;
           skips = 0;
           heal = 0;
           noCache = false;
