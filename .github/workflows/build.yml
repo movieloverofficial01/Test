@@ -43,7 +43,9 @@ jobs:
           sed -i 's|<application|<uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <application|' $M
           S=android/app/src/main/res/values/styles.xml
           sed -i '/name="AppTheme.NoActionBar"/a\        <item name="android:windowBackground">#15141A</item>\n        <item name="android:statusBarColor">#15141A</item>\n        <item name="android:navigationBarColor">#15141A</item>\n        <item name="android:windowLightStatusBar">false</item>' $S
-          sed -i '/^dependencies {/a\    implementation "androidx.media3:media3-exoplayer:1.5.1"\n    implementation "androidx.media3:media3-exoplayer-hls:1.5.1"\n    implementation "androidx.media3:media3-ui:1.5.1"\n    implementation "androidx.media3:media3-database:1.5.1"\n    implementation "androidx.media3:media3-datasource:1.5.1"\n    implementation "org.jellyfin.media3:media3-ffmpeg-decoder:1.5.1+1"' android/app/build.gradle
+          sed -i '/^dependencies {/a\    implementation "androidx.media3:media3-exoplayer:1.5.1"\n    implementation "androidx.media3:media3-exoplayer-hls:1.5.1"\n    implementation "androidx.media3:media3-ui:1.5.1"\n    implementation "androidx.media3:media3-database:1.5.1"\n    implementation "androidx.media3:media3-datasource:1.5.1"\n    implementation "org.jellyfin.media3:media3-ffmpeg-decoder:1.5.1+1"\n    implementation "org.videolan.android:libvlc-all:3.6.0"' android/app/build.gradle
+          sed -i '/defaultConfig {/a\        ndk { abiFilters "arm64-v8a", "armeabi-v7a" }' android/app/build.gradle
+          sed -i '/^android {/a\    packaging { jniLibs { pickFirsts.add("**/libc++_shared.so") } }' android/app/build.gradle
           command -v convert >/dev/null || sudo apt-get install -y imagemagick
           R=android/app/src/main/res
           for d in mdpi:48:108 hdpi:72:162 xhdpi:96:216 xxhdpi:144:324 xxxhdpi:192:432; do
