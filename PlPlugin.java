@@ -177,6 +177,7 @@ public class PlPlugin extends Plugin {
   private boolean vlcWait = true;
   private boolean vlcSw = false;
   private int vlcGen = 0;
+  private boolean vlcVout = false;
 
   private final org.videolan.libvlc.MediaPlayer.EventListener vlcListener = new org.videolan.libvlc.MediaPlayer.EventListener() {
     @Override
@@ -213,6 +214,7 @@ public class PlPlugin extends Plugin {
           } else if (t == org.videolan.libvlc.MediaPlayer.Event.ESAdded || t == org.videolan.libvlc.MediaPlayer.Event.ESSelected) {
             notifyListeners("pl", snapV("tracks"));
           } else if (t == org.videolan.libvlc.MediaPlayer.Event.Vout) {
+            vlcVout = true;
             notifyListeners("pl", snapV("size"));
           }
         }
@@ -263,18 +265,7 @@ public class PlPlugin extends Plugin {
         if (gen != vlcGen || vlc == null || vlcSw || !vlcWant) return;
         boolean bad = false;
         try {
-          if (vlc.getVideoTracksCount() > 0) {
-            long shown = -1;
-            org.videolan.libvlc.interfaces.IMedia im = vlc.getMedia();
-            if (im != null) {
-              try {
-                org.videolan.libvlc.interfaces.IMedia.Stats st = im.getStats();
-                if (st != null) shown = st.displayedPictures;
-              } catch (Throwable t) { }
-              try { im.release(); } catch (Throwable t) { }
-            }
-            if (shown == 0 || vlc.getVoutCount() == 0) bad = true;
-          }
+          if (vlc.getCurrentVideoTrack() != null && !vlcVout) bad = true;
         } catch (Throwable t) { }
         if (!bad) return;
         long pos = Math.max(0, vlc.getTime());
@@ -306,6 +297,7 @@ public class PlPlugin extends Plugin {
     vlcLib = new LibVLC(getContext(), opts);
     vlc = new org.videolan.libvlc.MediaPlayer(vlcLib);
     vlcReady = false;
+    vlcVout = false;
     vlcWait = true;
     vlcWant = true;
     vlc.setEventListener(vlcListener);
