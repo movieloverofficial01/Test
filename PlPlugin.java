@@ -1759,7 +1759,44 @@ public class PlPlugin extends Plugin {
   @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 6);
+    o.put("v", 7);
+    call.resolve(o);
+  }
+
+  private boolean notifOn() {
+    try {
+      android.app.NotificationManager nm = (android.app.NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+      return nm == null || nm.areNotificationsEnabled();
+    } catch (Throwable t) {
+      return true;
+    }
+  }
+
+  @PluginMethod
+  public void notifStatus(PluginCall call) {
+    JSObject o = new JSObject();
+    o.put("on", notifOn());
+    call.resolve(o);
+  }
+
+  @PluginMethod
+  public void notifAsk(PluginCall call) {
+    try {
+      if (!notifOn()) {
+        android.content.SharedPreferences sp = getContext().getSharedPreferences("nx", Context.MODE_PRIVATE);
+        if (Build.VERSION.SDK_INT >= 33 && !sp.getBoolean("nAsked", false)) {
+          sp.edit().putBoolean("nAsked", true).apply();
+          getActivity().requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7421);
+        } else {
+          Intent it = new Intent("android.settings.APP_NOTIFICATION_SETTINGS");
+          it.putExtra("android.provider.extra.APP_PACKAGE", getContext().getPackageName());
+          it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+          getContext().startActivity(it);
+        }
+      }
+    } catch (Throwable t) { }
+    JSObject o = new JSObject();
+    o.put("on", notifOn());
     call.resolve(o);
   }
 
