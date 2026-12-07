@@ -606,7 +606,7 @@ public class DlPlugin extends Plugin {
       ContentValues v = new ContentValues();
       v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
       v.put(MediaStore.MediaColumns.MIME_TYPE, mimeOf(name));
-      v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/MoflixBD");
+      v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Nexus Player");
       v.put(MediaStore.MediaColumns.IS_PENDING, 1);
       Uri u = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
       if (u == null) throw new IOException("Cannot create file");

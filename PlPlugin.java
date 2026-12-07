@@ -257,16 +257,43 @@ public class PlPlugin extends Plugin {
   }
 
   // Some files play audio only with the VLC hardware decoder (black screen). Detect it and retry with software decoding.
-  private void vlcCheckVideo() {
+  // Number of video frames VLC has really shown (read by reflection so it cannot break the build); -1 if unknown.
+  private long vlcShown() {
+    try {
+      Object im = vlc.getClass().getMethod("getMedia").invoke(vlc);
+      if (im == null) return -1;
+      Class<?> ic = Class.forName("org.videolan.libvlc.interfaces.IMedia");
+      try {
+        Object st = ic.getMethod("getStats").invoke(im);
+        if (st == null) return -1;
+        return ((Number) st.getClass().getField("displayedPictures").get(st)).longValue();
+      } finally {
+        try { ic.getMethod("release").invoke(im); } catch (Throwable t) { }
+      }
+    } catch (Throwable t) {
+      return -1;
+    }
+  }
+
+  private void vlcCheckVideo() { vlcCheckVideo(0); }
+
+  private void vlcCheckVideo(final int n) {
     if (vlcSw) return;
-    final int gen = ++vlcGen;
+    final int gen = n == 0 ? ++vlcGen : vlcGen;
     handler.postDelayed(new Runnable() {
       public void run() {
         if (gen != vlcGen || vlc == null || vlcSw || !vlcWant) return;
-        boolean bad = false;
+        boolean bad = false, wait = false;
         try {
-          if (vlc.getCurrentVideoTrack() != null && !vlcVout) bad = true;
+          if (vlc.getCurrentVideoTrack() != null) {
+            long shown = vlcShown();
+            if (shown < 0) bad = !vlcVout;
+            else if (shown == 0) {
+              if (vlc.getTime() > 2000) bad = true; else wait = true;
+            }
+          }
         } catch (Throwable t) { }
+        if (wait && n < 4) { vlcCheckVideo(n + 1); return; }
         if (!bad) return;
         long pos = Math.max(0, vlc.getTime());
         vlcSw = true;
@@ -308,6 +335,7 @@ public class PlPlugin extends Plugin {
     vlv.setVisibility(View.VISIBLE);
     Media m = new Media(vlcLib, Uri.parse(lUrl));
     m.setHWDecoderEnabled(!vlcSw, false);
+    if (vlcSw) m.addOption(":codec=avcodec,all");
     m.addOption(":http-user-agent=Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
     if (startMs > 1000) m.addOption(":start-time=" + (startMs / 1000.0));
     vlc.setMedia(m);
