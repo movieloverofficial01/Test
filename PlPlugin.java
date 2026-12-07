@@ -178,6 +178,7 @@ public class PlPlugin extends Plugin {
   private boolean vlcSw = false;
   private int vlcGen = 0;
   private boolean vlcVout = false;
+  private boolean vlcFrameSent = false;
 
   private final org.videolan.libvlc.MediaPlayer.EventListener vlcListener = new org.videolan.libvlc.MediaPlayer.EventListener() {
     @Override
@@ -216,11 +217,20 @@ public class PlPlugin extends Plugin {
           } else if (t == org.videolan.libvlc.MediaPlayer.Event.Vout) {
             vlcVout = true;
             notifyListeners("pl", snapV("size"));
+            vlcFrame();
           }
         }
       });
     }
   };
+
+  // ExoPlayer tells the web layer when the first picture is on screen ("frame"), and only then the web page
+  // becomes transparent. VLC never did that, so the page stayed black on top of the video (audio only).
+  private void vlcFrame() {
+    if (vlc == null || vlcFrameSent) return;
+    vlcFrameSent = true;
+    notifyListeners("pl", snapV("frame"));
+  }
 
   private void ensureVlcView() {
     if (vlv != null) return;
@@ -294,7 +304,10 @@ public class PlPlugin extends Plugin {
           }
         } catch (Throwable t) { }
         if (wait && n < 4) { vlcCheckVideo(n + 1); return; }
-        if (!bad) return;
+        if (!bad) {
+          vlcFrame();
+          return;
+        }
         long pos = Math.max(0, vlc.getTime());
         vlcSw = true;
         releaseVlc();
@@ -325,14 +338,15 @@ public class PlPlugin extends Plugin {
     vlc = new org.videolan.libvlc.MediaPlayer(vlcLib);
     vlcReady = false;
     vlcVout = false;
+    vlcFrameSent = false;
     vlcWait = true;
     vlcWant = true;
     vlc.setEventListener(vlcListener);
-    vlc.attachViews(vlv, null, true, false);
-    vlc.setVideoScale(org.videolan.libvlc.MediaPlayer.ScaleType.SURFACE_BEST_FIT);
     vlv.setScaleX(1f);
     vlv.setScaleY(1f);
     vlv.setVisibility(View.VISIBLE);
+    vlc.attachViews(vlv, null, true, false);
+    vlc.setVideoScale(org.videolan.libvlc.MediaPlayer.ScaleType.SURFACE_BEST_FIT);
     Media m = new Media(vlcLib, Uri.parse(lUrl));
     m.setHWDecoderEnabled(!vlcSw, false);
     if (vlcSw) m.addOption(":codec=avcodec,all");
@@ -446,6 +460,7 @@ public class PlPlugin extends Plugin {
   private final Runnable tick = new Runnable() {
     public void run() {
       if (vlc != null) {
+        if (!vlcFrameSent && vlcReady && (vlcVout || vlc.getTime() > 1500)) vlcFrame();
         notifyListeners("pl", snapV("time"));
         handler.postDelayed(this, 400);
         return;
