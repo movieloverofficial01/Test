@@ -175,6 +175,8 @@ public class PlPlugin extends Plugin {
   private boolean vlcReady = false;
   private boolean vlcWant = false;
   private boolean vlcWait = true;
+  private boolean vlcSw = false;
+  private int vlcGen = 0;
 
   private final org.videolan.libvlc.MediaPlayer.EventListener vlcListener = new org.videolan.libvlc.MediaPlayer.EventListener() {
     @Override
@@ -190,6 +192,7 @@ public class PlPlugin extends Plugin {
               vlcReady = true;
               ready = true;
               notifyListeners("pl", snapV("ready"));
+              vlcCheckVideo();
             } else {
               notifyListeners("pl", snapV("state"));
             }
@@ -251,6 +254,44 @@ public class PlPlugin extends Plugin {
     if (vlv != null) vlv.setVisibility(View.GONE);
   }
 
+  // Some files play audio only with the VLC hardware decoder (black screen). Detect it and retry with software decoding.
+  private void vlcCheckVideo() {
+    if (vlcSw) return;
+    final int gen = ++vlcGen;
+    handler.postDelayed(new Runnable() {
+      public void run() {
+        if (gen != vlcGen || vlc == null || vlcSw || !vlcWant) return;
+        boolean bad = false;
+        try {
+          if (vlc.getVideoTracksCount() > 0) {
+            long shown = -1;
+            org.videolan.libvlc.interfaces.IMedia im = vlc.getMedia();
+            if (im != null) {
+              try {
+                org.videolan.libvlc.interfaces.IMedia.Stats st = im.getStats();
+                if (st != null) shown = st.displayedPictures;
+              } catch (Throwable t) { }
+              try { im.release(); } catch (Throwable t) { }
+            }
+            if (shown == 0 || vlc.getVoutCount() == 0) bad = true;
+          }
+        } catch (Throwable t) { }
+        if (!bad) return;
+        long pos = Math.max(0, vlc.getTime());
+        vlcSw = true;
+        releaseVlc();
+        try {
+          startVlc(pos, true);
+        } catch (Throwable x) {
+          JSObject eo = new JSObject();
+          eo.put("t", "error");
+          eo.put("msg", "VLC engine failed: " + x);
+          notifyListeners("pl", eo);
+        }
+      }
+    }, 2500);
+  }
+
   private void startVlc(long startMs, boolean pw) throws Exception {
     ensureView();
     ensureVlcView();
@@ -274,7 +315,7 @@ public class PlPlugin extends Plugin {
     vlv.setScaleY(1f);
     vlv.setVisibility(View.VISIBLE);
     Media m = new Media(vlcLib, Uri.parse(lUrl));
-    m.setHWDecoderEnabled(true, false);
+    m.setHWDecoderEnabled(!vlcSw, false);
     m.addOption(":http-user-agent=Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
     if (startMs > 1000) m.addOption(":start-time=" + (startMs / 1000.0));
     vlc.setMedia(m);
@@ -1213,6 +1254,7 @@ public class PlPlugin extends Plugin {
           goodPos = 0;
           bad.clear();
           vlcTried = false;
+          vlcSw = false;
           if ("VLC".equals(dec)) {
             startVlc(0, true);
           } else {
