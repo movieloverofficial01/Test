@@ -442,6 +442,30 @@ public class PlPlugin extends Plugin {
     @Override
     public void onTracksChanged(Tracks t) {
       skipBad(t);
+      if (player != null && fbOk()) {
+        boolean aud = false;
+        boolean audOk = false;
+        boolean vid = false;
+        boolean vidOk = false;
+        for (Tracks.Group g : t.getGroups()) {
+          int ty = g.getType();
+          if (ty != C.TRACK_TYPE_AUDIO && ty != C.TRACK_TYPE_VIDEO) continue;
+          for (int i = 0; i < g.length; i++) {
+            boolean ok = g.isTrackSupported(i);
+            if (ty == C.TRACK_TYPE_AUDIO) {
+              aud = true;
+              if (ok) audOk = true;
+            } else {
+              vid = true;
+              if (ok) vidOk = true;
+            }
+          }
+        }
+        if ((vid && !vidOk) || (aud && !audOk)) {
+          fallbackVlc(player.getCurrentPosition());
+          return;
+        }
+      }
       notifyListeners("pl", snap("tracks"));
     }
 
@@ -463,7 +487,7 @@ public class PlPlugin extends Plugin {
       boolean src = e.errorCode >= 2000 && e.errorCode < 4000;
       boolean hw = "HW".equals(effDec());
       if (player != null && fbOk() && (em.contains("AudioRenderer") || e.errorCode == PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
-          || e.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED || e.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+          || (e.errorCode >= 3000 && e.errorCode < 5000)
           || (src && heal >= 2))) {
         fallbackVlc(player.getCurrentPosition());
         return;
