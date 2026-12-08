@@ -2,6 +2,14 @@ package com.moflixbd.app;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Intent;
+import android.content.IntentFilter;
+import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -54,6 +62,177 @@ public class DlPlugin extends Plugin {
   }
 
   private final Map<String, Task> tasks = new ConcurrentHashMap<>();
+
+  static class Job {
+    String url;
+    String name;
+    String uri;
+    int conn;
+    long loaded;
+  }
+
+  private final Map<String, Job> jobs = new ConcurrentHashMap<>();
+  private static final String ACT = "com.moflixbd.app.DL_ACT";
+  private static final String CHP = "nx_dl_progress";
+  private static final String CHD = "nx_dl_done";
+  private BroadcastReceiver rcv;
+
+  @Override
+  public void load() {
+    try {
+      rcv = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context c, Intent i) {
+          try { act(i.getStringExtra("id"), i.getStringExtra("a")); } catch (Throwable e) { }
+        }
+      };
+      ContextCompat.registerReceiver(getContext(), rcv, new IntentFilter(ACT), ContextCompat.RECEIVER_NOT_EXPORTED);
+    } catch (Throwable e) { }
+  }
+
+  @Override
+  protected void handleOnDestroy() {
+    try { if (rcv != null) getContext().unregisterReceiver(rcv); } catch (Throwable e) { }
+    rcv = null;
+  }
+
+  // ---- download notification (progress + Pause / Cancel, then Download complete) ----
+  private NotificationManager nmgr() {
+    return (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
+  }
+
+  private void ensureCh() {
+    if (Build.VERSION.SDK_INT >= 26) {
+      NotificationManager m = nmgr();
+      if (m == null) return;
+      NotificationChannel a = new NotificationChannel(CHP, "Downloads in progress", NotificationManager.IMPORTANCE_LOW);
+      a.setShowBadge(false);
+      m.createNotificationChannel(a);
+      NotificationChannel b = new NotificationChannel(CHD, "Download complete", NotificationManager.IMPORTANCE_DEFAULT);
+      m.createNotificationChannel(b);
+    }
+  }
+
+  private int smallIcon() {
+    int r = getContext().getResources().getIdentifier("ic_stat_nx", "drawable", getContext().getPackageName());
+    return r != 0 ? r : android.R.drawable.stat_sys_download;
+  }
+
+  private PendingIntent pi(String id, String a) {
+    Intent i = new Intent(ACT).setPackage(getContext().getPackageName()).putExtra("id", id).putExtra("a", a);
+    int fl = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+    return PendingIntent.getBroadcast(getContext(), (id + a).hashCode(), i, fl);
+  }
+
+  private PendingIntent openApp() {
+    Intent i = getContext().getPackageManager().getLaunchIntentForPackage(getContext().getPackageName());
+    if (i == null) return null;
+    int fl = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+    return PendingIntent.getActivity(getContext(), 1, i, fl);
+  }
+
+  private static String nbytes(long b) {
+    if (b >= 1073741824L) return String.format(Locale.US, "%.1f GB", b / 1073741824.0);
+    if (b >= 1048576L) return Math.round(b / 1048576.0) + " MB";
+    return Math.round(b / 1024.0) + " KB";
+  }
+
+  private static String nspeed(long s) {
+    if (s >= 1048576L) return String.format(Locale.US, "%.1f MB/s", s / 1048576.0);
+    return Math.round(s / 1024.0) + " KB/s";
+  }
+
+  private static String nleft(long s) {
+    long h = s / 3600;
+    long m = s % 3600 / 60;
+    long c = s % 60;
+    return (h > 0 ? h + "h " : "") + (m > 0 ? m + "m " : "") + c + "s";
+  }
+
+  private void notif(String id, String state, long loaded, long total, long speed, boolean res, String err) {
+    NotificationManager m = nmgr();
+    if (m == null) return;
+    int nid = id.hashCode();
+    if ("cancel".equals(state)) {
+      m.cancel(nid);
+      return;
+    }
+    Job j = jobs.get(id);
+    String name = j != null && j.name != null ? j.name : "Download";
+    boolean run = "run".equals(state);
+    boolean pause = "pause".equals(state);
+    boolean done = "done".equals(state);
+    ensureCh();
+    int pct = total > 0 ? (int) Math.min(100L, loaded * 100L / total) : 0;
+    NotificationCompat.Builder b = new NotificationCompat.Builder(getContext(), (run || pause) ? CHP : CHD)
+      .setSmallIcon(smallIcon())
+      .setColor(0xFFDC5B2F)
+      .setContentTitle(name)
+      .setShowWhen(false)
+      .setOnlyAlertOnce(run || pause);
+    PendingIntent open = openApp();
+    if (open != null) b.setContentIntent(open);
+    if (run || pause) {
+      b.setProgress(100, pct, run && total <= 0);
+      String sz = total > 0 ? nbytes(loaded) + " / " + nbytes(total) : nbytes(loaded);
+      if (run) {
+        String tx = (total > 0 ? pct + "% · " : "") + sz;
+        if (speed > 0) {
+          tx += " · " + nspeed(speed);
+          if (total > loaded) tx += " · " + nleft((total - loaded) / speed) + " left";
+        }
+        b.setContentText(tx);
+        if (res) b.addAction(0, "Pause", pi(id, "pause"));
+        b.addAction(0, "Cancel", pi(id, "cancel"));
+      } else {
+        b.setContentText("Paused · " + (total > 0 ? pct + "% · " : "") + sz);
+        b.addAction(0, "Resume", pi(id, "resume"));
+        b.addAction(0, "Cancel", pi(id, "cancel"));
+      }
+    } else if (done) {
+      b.setContentText("Download complete · " + nbytes(total > 0 ? total : loaded));
+      b.setAutoCancel(true);
+    } else {
+      b.setContentText("Download failed" + (err != null && !err.isEmpty() ? " – " + err : ""));
+      b.setAutoCancel(true);
+    }
+    m.notify(nid, b.build());
+  }
+
+  // Pause / Resume / Cancel pressed in the notification.
+  private void act(String id, String a) {
+    if (id == null || a == null) return;
+    Task t = tasks.get(id);
+    Job j = jobs.get(id);
+    if ("pause".equals(a) || "cancel".equals(a)) {
+      if (t != null) {
+        t.why = a;
+        t.stop = true;
+      } else if ("cancel".equals(a)) {
+        if (j != null && j.uri != null && !j.uri.isEmpty()) {
+          delete(getContext().getContentResolver(), j.uri);
+          clearSegs(j.uri);
+        }
+        emit(id, "cancel", 0, 0, 0, "", false, null);
+      }
+    } else if ("resume".equals(a)) {
+      if (t == null && j != null) launch(id, j);
+    }
+  }
+
+  private void launch(final String id, final Job j) {
+    Task old = tasks.get(id);
+    if (old != null) old.stop = true;
+    final Task t = new Task();
+    tasks.put(id, t);
+    final long startAt = j.loaded;
+    final String u = j.uri == null ? "" : j.uri;
+    new Thread(new Runnable() {
+      public void run() {
+        work(id, j.url, j.name, u, startAt, t, j.conn);
+      }
+    }).start();
+  }
 
   private long dirSize(File f) {
     File[] l = f.listFiles();
@@ -129,7 +308,7 @@ public class DlPlugin extends Plugin {
   @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 4);
+    o.put("v", 5);
     call.resolve(o);
   }
 
@@ -305,15 +484,14 @@ public class DlPlugin extends Plugin {
     final int conn = call.getInt("conn", 1);
     Double d = call.getDouble("loaded");
     final long startAt = d == null ? 0 : d.longValue();
-    Task old = tasks.get(id);
-    if (old != null) old.stop = true;
-    final Task t = new Task();
-    tasks.put(id, t);
-    new Thread(new Runnable() {
-      public void run() {
-        work(id, url, name, savedUri, startAt, t, conn);
-      }
-    }).start();
+    Job jb = new Job();
+    jb.url = url;
+    jb.name = name;
+    jb.uri = savedUri;
+    jb.conn = conn;
+    jb.loaded = startAt;
+    jobs.put(id, jb);
+    launch(id, jb);
     call.resolve();
   }
 
@@ -331,6 +509,14 @@ public class DlPlugin extends Plugin {
   public void remove(PluginCall call) {
     String uri = call.getString("uri", "");
     if (uri != null && !uri.isEmpty()) delete(getContext().getContentResolver(), uri);
+    String id = call.getString("id", "");
+    if (id != null && !id.isEmpty()) {
+      jobs.remove(id);
+      try {
+        NotificationManager m = nmgr();
+        if (m != null) m.cancel(id.hashCode());
+      } catch (Throwable e) { }
+    }
     call.resolve();
   }
 
@@ -674,5 +860,12 @@ public class DlPlugin extends Plugin {
     o.put("res", res);
     if (err != null) o.put("err", err);
     notifyListeners("progress", o);
+    Job j = jobs.get(id);
+    if (j != null) {
+      if (uri != null && !uri.isEmpty()) j.uri = uri;
+      j.loaded = loaded;
+    }
+    try { notif(id, state, loaded, total, speed, res, err); } catch (Throwable e) { }
+    if ("done".equals(state) || "cancel".equals(state)) jobs.remove(id);
   }
 }

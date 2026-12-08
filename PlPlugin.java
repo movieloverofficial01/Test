@@ -1,6 +1,12 @@
 package com.moflixbd.app;
 
 import android.app.Activity;
+import android.app.RecoverableSecurityException;
+import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.IntentSender;
+import androidx.activity.result.IntentSenderRequest;
+import androidx.activity.result.contract.ActivityResultContracts;
 import android.content.Context;
 import android.media.AudioManager;
 import android.provider.Settings;
@@ -1774,7 +1780,7 @@ public class PlPlugin extends Plugin {
   @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 7);
+    o.put("v", 8);
     call.resolve(o);
   }
 
@@ -1802,7 +1808,7 @@ public class PlPlugin extends Plugin {
         if (Build.VERSION.SDK_INT >= 33 && !sp.getBoolean("nAsked", false)) {
           sp.edit().putBoolean("nAsked", true).apply();
           getActivity().requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 7421);
-        } else {
+        } else if (!Boolean.TRUE.equals(call.getBoolean("soft", false))) {
           Intent it = new Intent("android.settings.APP_NOTIFICATION_SETTINGS");
           it.putExtra("android.provider.extra.APP_PACKAGE", getContext().getPackageName());
           it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -2008,6 +2014,87 @@ public class PlPlugin extends Plugin {
     o.put("name", name);
     o.put("size", size);
     return o;
+  }
+
+  // Share a video with other apps.
+  @PluginMethod
+  public void shareFile(PluginCall call) {
+    try {
+      Uri uri = Uri.parse(call.getString("uri", ""));
+      if ("file".equals(uri.getScheme())) {
+        uri = androidx.core.content.FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", new File(uri.getPath()));
+      }
+      Intent i = new Intent(Intent.ACTION_SEND);
+      i.setType("video/*");
+      i.putExtra(Intent.EXTRA_STREAM, uri);
+      i.setClipData(ClipData.newRawUri("", uri));
+      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+      getActivity().startActivity(Intent.createChooser(i, "Share video"));
+      call.resolve();
+    } catch (Exception e) {
+      call.reject(String.valueOf(e.getMessage()));
+    }
+  }
+
+  // Delete a video from the phone. Videos made by other apps need the system's own "Allow" prompt.
+  @PluginMethod
+  public void delFile(final PluginCall call) {
+    final String u = call.getString("uri", "");
+    ui(new Runnable() {
+      public void run() {
+        try {
+          Uri uri = Uri.parse(u);
+          if ("file".equals(uri.getScheme())) {
+            File f = new File(uri.getPath());
+            JSObject o = new JSObject();
+            o.put("ok", !f.exists() || f.delete());
+            call.resolve(o);
+            return;
+          }
+          ContentResolver cr = getContext().getContentResolver();
+          int n;
+          try {
+            n = cr.delete(uri, null, null);
+          } catch (SecurityException se) {
+            IntentSender is = null;
+            if (Build.VERSION.SDK_INT >= 30) {
+              is = MediaStore.createDeleteRequest(cr, java.util.Collections.singletonList(uri)).getIntentSender();
+            } else if (Build.VERSION.SDK_INT >= 29 && se instanceof RecoverableSecurityException) {
+              is = ((RecoverableSecurityException) se).getUserAction().getActionIntent().getIntentSender();
+            }
+            if (is == null) {
+              call.reject("No permission to delete this video");
+              return;
+            }
+            Intent it = new Intent(ActivityResultContracts.StartIntentSenderForResult.ACTION_INTENT_SENDER_REQUEST);
+            it.putExtra(ActivityResultContracts.StartIntentSenderForResult.EXTRA_INTENT_SENDER_REQUEST, new IntentSenderRequest.Builder(is).build());
+            startActivityForResult(call, it, "delDone");
+            return;
+          }
+          JSObject o = new JSObject();
+          o.put("ok", n > 0);
+          call.resolve(o);
+        } catch (Exception e) {
+          call.reject(String.valueOf(e.getMessage()));
+        }
+      }
+    });
+  }
+
+  @ActivityCallback
+  private void delDone(PluginCall call, ActivityResult r) {
+    if (call == null) return;
+    boolean ok = r.getResultCode() == Activity.RESULT_OK;
+    if (ok && Build.VERSION.SDK_INT < 30) {
+      try {
+        ok = getContext().getContentResolver().delete(Uri.parse(call.getString("uri", "")), null, null) > 0;
+      } catch (Exception e) {
+        ok = false;
+      }
+    }
+    JSObject o = new JSObject();
+    o.put("ok", ok);
+    call.resolve(o);
   }
 
   @Override
