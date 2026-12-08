@@ -19,6 +19,7 @@ jobs:
         run: |
           mkdir -p www
           cp index.html www/index.html
+          cp intro_p.mp4 intro_l.mp4 www/
           sed -i "s|__BUILD__|${GITHUB_SHA::7} $(date -u '+%d %b %H:%M') UTC|" www/index.html
           npm init -y
           npm i @capacitor/core @capacitor/cli @capacitor/android
