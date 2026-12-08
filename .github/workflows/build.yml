@@ -52,10 +52,14 @@ jobs:
             IFS=: read n s f <<< "$d"
             convert icon.jpg -resize ${s}x${s}! $R/mipmap-$n/ic_launcher.png
             convert icon.jpg -resize ${s}x${s}! $R/mipmap-$n/ic_launcher_round.png
-            inner=$((f*66/100))
+            inner=$((f*85/100))
             convert icon.jpg -resize ${inner}x${inner}! -background none -gravity center -extent ${f}x${f} $R/mipmap-$n/ic_launcher_foreground.png
           done
-          echo '<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#15141A</color></resources>' > $R/values/ic_launcher_background.xml
+          echo '<?xml version="1.0" encoding="utf-8"?><resources><color name="ic_launcher_background">#000000</color></resources>' > $R/values/ic_launcher_background.xml
+          mkdir -p $R/drawable
+          cat > $R/drawable/ic_stat_nx.xml <<'XML'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FFFFFFFF" android:fillType="evenOdd" android:pathData="M7,2h10a5,5 0 0 1 5,5v10a5,5 0 0 1 -5,5H7a5,5 0 0 1 -5,-5V7a5,5 0 0 1 5,-5z M10,7.5v9l7,-4.5z"/></vector>
+          XML
           npx cap sync android
       - name: Build debug APK
         run: |
