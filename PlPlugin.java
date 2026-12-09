@@ -68,6 +68,11 @@ import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.Renderer;
 import androidx.media3.exoplayer.RenderersFactory;
 import androidx.media3.exoplayer.audio.AudioRendererEventListener;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.common.audio.AudioProcessor;
+import androidx.media3.common.audio.BaseAudioProcessor;
+import android.media.MediaMetadataRetriever;
+import java.util.HashMap;
 import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter;
@@ -120,6 +125,7 @@ public class PlPlugin extends Plugin {
 
   public static volatile boolean autoPip = false;
   public static volatile boolean wantPlay = false;
+  static volatile boolean vcOn = false;
   private static volatile boolean bgPlay = false;
   private ExoPlayer player;
   private PlayerView pv;
@@ -141,6 +147,7 @@ public class PlPlugin extends Plugin {
   private boolean ready = false;
   private String curUri = "";
   private final List<MediaItem.SubtitleConfiguration> subs = new ArrayList<>();
+  private static final String UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36";
   private static SimpleCache vcache;
   private static long vmax = 0;
   private static StandaloneDatabaseProvider dbp;
@@ -185,6 +192,12 @@ public class PlPlugin extends Plugin {
   private int vlcGen = 0;
   private boolean vlcVout = false;
   private boolean vlcFrameSent = false;
+  private boolean vlcLoop = false;
+  private boolean vlcVc = false;
+  private boolean vlcPauseAfter = false;
+  private String subSz = "Normal";
+  private String subCol = "White";
+  private String subBgs = "Shadow";
 
   private final org.videolan.libvlc.MediaPlayer.EventListener vlcListener = new org.videolan.libvlc.MediaPlayer.EventListener() {
     @Override
@@ -201,6 +214,13 @@ public class PlPlugin extends Plugin {
               ready = true;
               notifyListeners("pl", snapV("ready"));
               vlcCheckVideo();
+              vlcFx();
+              if (vlcPauseAfter) {
+                vlcPauseAfter = false;
+                vlcWant = false;
+                wantPlay = false;
+                vlc.pause();
+              }
             } else {
               notifyListeners("pl", snapV("state"));
             }
@@ -211,6 +231,12 @@ public class PlPlugin extends Plugin {
               notifyListeners("pl", snapV("state"));
             }
           } else if (t == org.videolan.libvlc.MediaPlayer.Event.EndReached) {
+            if (vlcLoop) {
+              vlcWant = true;
+              vlc.stop();
+              vlc.play();
+              return;
+            }
             vlcWant = false;
             notifyListeners("pl", snapV("ended"));
           } else if (t == org.videolan.libvlc.MediaPlayer.Event.EncounteredError) {
@@ -336,11 +362,35 @@ public class PlPlugin extends Plugin {
     pv.setPlayer(null);
     pv.setVisibility(View.GONE);
     vlcTried = true;
-    ArrayList<String> opts = new ArrayList<String>();
-    opts.add("--http-reconnect");
-    opts.add("--network-caching=3000");
-    opts.add("--file-caching=1500");
-    vlcLib = new LibVLC(getContext(), opts);
+    ArrayList<String> base = new ArrayList<String>();
+    base.add("--http-reconnect");
+    base.add("--network-caching=" + Math.max(4000, Math.min(lBmin, 20000)));
+    base.add("--file-caching=2000");
+    ArrayList<String> sub = new ArrayList<String>(base);
+    subOpts(sub);
+    ArrayList<ArrayList<String>> tries = new ArrayList<ArrayList<String>>();
+    if (vcOn) {
+      ArrayList<String> full = new ArrayList<String>(sub);
+      voiceOpts(full, true);
+      tries.add(full);
+      ArrayList<String> mini = new ArrayList<String>(sub);
+      voiceOpts(mini, false);
+      tries.add(mini);
+    }
+    tries.add(sub);
+    tries.add(base);
+    LibVLC lib = null;
+    for (ArrayList<String> o : tries) {
+      try {
+        lib = new LibVLC(getContext(), o);
+        break;
+      } catch (Throwable t) {
+        lib = null;
+      }
+    }
+    if (lib == null) throw new Exception("VLC engine could not start");
+    vlcVc = vcOn;
+    vlcLib = lib;
     vlc = new org.videolan.libvlc.MediaPlayer(vlcLib);
     vlcReady = false;
     vlcVout = false;
@@ -356,7 +406,7 @@ public class PlPlugin extends Plugin {
     Media m = new Media(vlcLib, Uri.parse(lUrl));
     m.setHWDecoderEnabled(!vlcSw, false);
     if (vlcSw) m.addOption(":codec=avcodec,all");
-    m.addOption(":http-user-agent=Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
+    m.addOption(":http-user-agent=" + UA);
     if (startMs > 1000) m.addOption(":start-time=" + (startMs / 1000.0));
     vlc.setMedia(m);
     m.release();
@@ -367,16 +417,91 @@ public class PlPlugin extends Plugin {
     handler.post(tick);
   }
 
+  // Subtitle look for the VLC engine (applied when the engine starts).
+  private void subOpts(ArrayList<String> o) {
+    int rel = 16;
+    if ("Small".equals(subSz)) rel = 20;
+    else if ("Large".equals(subSz)) rel = 12;
+    else if ("Extra large".equals(subSz)) rel = 9;
+    int col = 0xFFFFFF;
+    if ("Yellow".equals(subCol)) col = 0xFFE066;
+    else if ("Cyan".equals(subCol)) col = 0x66FFFF;
+    o.add("--freetype-rel-fontsize=" + rel);
+    o.add("--freetype-color=" + col);
+    o.add("--freetype-background-opacity=" + ("Box".equals(subBgs) ? 200 : 0));
+  }
+
+  // Clear voice for the VLC engine: lifts quiet dialogue and softens loud effects.
+  private void voiceOpts(ArrayList<String> o, boolean tuned) {
+    o.add("--audio-filter=compressor");
+    if (!tuned) return;
+    o.add("--compressor-attack=15");
+    o.add("--compressor-release=300");
+    o.add("--compressor-threshold=-30");
+    o.add("--compressor-ratio=3");
+    o.add("--compressor-knee=6");
+    o.add("--compressor-makeup-gain=10");
+  }
+
+  private static final double[] VBF = {31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
+  private static final float[] VBV = {-6f, -5f, -3f, -1f, 0f, 2f, 4f, 5f, 3f, 0f};
+
+  // Volume boost, equalizer, bass and clear voice on the VLC engine.
+  private void vlcFx() {
+    if (vlc == null) return;
+    try { vlc.setVolume(Math.max(0, Math.min(200, fxBoost))); } catch (Throwable t) { }
+    try {
+      float[] a = new float[10];
+      boolean any = false;
+      float mx = 0f;
+      for (int i = 0; i < 10; i++) {
+        double v = 0;
+        if (fxEq) v += gainAt(VBF[i], fxB);
+        if (fxBass > 0 && i < 4) v += fxBass / 100.0 * 9.0 * (4 - i) / 4.0;
+        if (vcOn) v += VBV[i];
+        v = Math.max(-20, Math.min(20, v));
+        a[i] = (float) v;
+        if (Math.abs(v) > 0.01) any = true;
+        if (v > mx) mx = (float) v;
+      }
+      Class<?> ec = Class.forName("org.videolan.libvlc.MediaPlayer$Equalizer");
+      Object eq = null;
+      if (any) {
+        eq = ec.getMethod("create").invoke(null);
+        ec.getMethod("setPreAmp", float.class).invoke(eq, -mx * 0.6f);
+        for (int i = 0; i < 10; i++) ec.getMethod("setAmp", int.class, float.class).invoke(eq, i, a[i]);
+      }
+      vlc.getClass().getMethod("setEqualizer", ec).invoke(vlc, eq);
+    } catch (Throwable t) { }
+  }
+
+  // The voice compressor is a LibVLC option, so changing it restarts the engine at the same spot.
+  private void vlcRestart() {
+    if (vlc == null) return;
+    long pos = Math.max(0, vlc.getTime());
+    vlcPauseAfter = !vlcWant;
+    releaseVlc();
+    try {
+      startVlc(pos, true);
+    } catch (Throwable x) {
+      JSObject eo = new JSObject();
+      eo.put("t", "error");
+      eo.put("msg", "VLC engine failed: " + x);
+      notifyListeners("pl", eo);
+    }
+  }
+
   private boolean fbOk() {
     return !vlcTried && !"HW".equals(effDec());
   }
 
   // Switch to the VLC engine at the given position.
-  private void fallbackVlc(final long pos) {
+  private void fallbackVlc(final long pos, final boolean sw) {
     final long p = safePos(pos);
     handler.post(new Runnable() {
       public void run() {
         try {
+          if (sw) vlcSw = true;
           startVlc(p, true);
         } catch (Throwable x) {
           JSObject eo = new JSObject();
@@ -497,7 +622,7 @@ public class PlPlugin extends Plugin {
           return;
         }
         if (player != null && d != C.TIME_UNSET && d > 0 && p < d - 15000 && fbOk()) {
-          fallbackVlc((seekTarget > 0 && System.currentTimeMillis() - seekAt < 20000) ? seekTarget : Math.max(goodPos, p));
+          fallbackVlc((seekTarget > 0 && System.currentTimeMillis() - seekAt < 20000) ? seekTarget : Math.max(goodPos, p), false);
           return;
         }
         notifyListeners("pl", snap("ended"));
@@ -544,7 +669,7 @@ public class PlPlugin extends Plugin {
           }
         }
         if ((vid && !vidOk) || (aud && !audOk)) {
-          fallbackVlc(player.getCurrentPosition());
+          fallbackVlc(player.getCurrentPosition(), vid && !vidOk);
           return;
         }
       }
@@ -571,7 +696,8 @@ public class PlPlugin extends Plugin {
       if (player != null && fbOk() && (em.contains("AudioRenderer") || e.errorCode == PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
           || (e.errorCode >= 3000 && e.errorCode < 5000)
           || (src && heal >= 2))) {
-        fallbackVlc(player.getCurrentPosition());
+        Format rf0 = (e instanceof ExoPlaybackException) ? ((ExoPlaybackException) e).rendererFormat : null;
+        fallbackVlc(player.getCurrentPosition(), rf0 != null && rf0.sampleMimeType != null && rf0.sampleMimeType.startsWith("video/"));
         return;
       }
       if (player != null && em.contains("AudioRenderer") && skips < 4) {
@@ -586,8 +712,7 @@ public class PlPlugin extends Plugin {
         Format vf = (e instanceof ExoPlaybackException) ? ((ExoPlaybackException) e).rendererFormat : null;
         if (vf != null && vf.sampleMimeType != null && vf.sampleMimeType.startsWith("video/")) {
           decTried = true;
-          decFix = "SW".equals(effDec()) ? "HW+" : "SW";
-          restartAt(player.getCurrentPosition());
+          fallbackVlc(player.getCurrentPosition(), true);
           return;
         }
       }
@@ -851,7 +976,6 @@ public class PlPlugin extends Plugin {
   private int lVmb = 512;
   private String lDec = "HW+";
   private int aStage = 0;
-  private String decFix = null;
   private boolean decTried = false;
   private boolean noFf = false;
   private boolean noAudio = false;
@@ -901,7 +1025,7 @@ public class PlPlugin extends Plugin {
         h = (HttpURLConnection) new URL(u).openConnection();
         h.setConnectTimeout(8000);
         h.setReadTimeout(8000);
-        h.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
+        h.setRequestProperty("User-Agent", UA);
         h.setRequestProperty("Range", "bytes=0-0");
         h.setRequestProperty("Accept-Encoding", "identity");
         int code = h.getResponseCode();
@@ -1042,9 +1166,133 @@ public class PlPlugin extends Plugin {
     return v;
   }
 
+  // Clear voice (ExoPlayer engine): boosts the dialogue channel, adds speech presence and keeps the level
+  // steady, so quiet voices come up and loud effects come down. Does nothing while the switch is off.
+  private static class VoiceProc extends BaseAudioProcessor {
+    private int ch = 2;
+    private float sr = 48000f;
+    private final float[] x1 = new float[8];
+    private final float[] x2 = new float[8];
+    private final float[] y1 = new float[8];
+    private final float[] y2 = new float[8];
+    private float b0, b1, b2, a1, a2;
+    private float aAtk, aRel, gDown, gUp;
+    private float env = 0f;
+    private float gain = 1f;
+    private final float[] f = new float[8];
+
+    @Override
+    protected AudioProcessor.AudioFormat onConfigure(AudioProcessor.AudioFormat in) throws AudioProcessor.UnhandledAudioFormatException {
+      if (in.encoding != C.ENCODING_PCM_16BIT || in.channelCount < 1 || in.channelCount > 8 || in.sampleRate <= 0) {
+        return AudioProcessor.AudioFormat.NOT_SET;
+      }
+      ch = in.channelCount;
+      sr = in.sampleRate;
+      double A = Math.pow(10.0, 3.5 / 40.0);
+      double w0 = 2.0 * Math.PI * 2800.0 / sr;
+      double al = Math.sin(w0) / (2.0 * 0.8);
+      double cs = Math.cos(w0);
+      double a0 = 1.0 + al / A;
+      b0 = (float) ((1.0 + al * A) / a0);
+      b1 = (float) ((-2.0 * cs) / a0);
+      b2 = (float) ((1.0 - al * A) / a0);
+      a1 = (float) ((-2.0 * cs) / a0);
+      a2 = (float) ((1.0 - al / A) / a0);
+      aAtk = (float) (1.0 - Math.exp(-1.0 / (sr * 0.008)));
+      aRel = (float) (1.0 - Math.exp(-1.0 / (sr * 0.45)));
+      gDown = (float) (1.0 - Math.exp(-1.0 / (sr * 0.010)));
+      gUp = (float) (1.0 - Math.exp(-1.0 / (sr * 0.25)));
+      for (int i = 0; i < 8; i++) {
+        x1[i] = 0f;
+        x2[i] = 0f;
+        y1[i] = 0f;
+        y2[i] = 0f;
+      }
+      env = 0f;
+      gain = 1f;
+      return in;
+    }
+
+    @Override
+    public void queueInput(ByteBuffer in) {
+      int pos = in.position();
+      int lim = in.limit();
+      int fs = ch * 2;
+      int frames = (lim - pos) / fs;
+      if (frames <= 0) {
+        in.position(lim);
+        return;
+      }
+      int bytes = frames * fs;
+      ByteBuffer out = replaceOutputBuffer(bytes);
+      if (!vcOn) {
+        in.limit(pos + bytes);
+        out.put(in);
+        in.limit(lim);
+        in.position(lim);
+        out.flip();
+        env = 0f;
+        gain = 1f;
+        return;
+      }
+      int front = ch >= 6 ? 3 : Math.min(ch, 2);
+      for (int n = 0; n < frames; n++) {
+        int base = pos + n * fs;
+        float pk = 0f;
+        for (int c = 0; c < ch; c++) f[c] = in.getShort(base + c * 2) / 32768f;
+        if (ch >= 6) {
+          f[2] *= 1.9f;
+          f[3] *= 0.4f;
+          f[4] *= 0.6f;
+          f[5] *= 0.6f;
+          if (ch == 8) {
+            f[6] *= 0.6f;
+            f[7] *= 0.6f;
+          }
+        } else if (ch == 2) {
+          float m = (f[0] + f[1]) * 0.275f;
+          f[0] += m;
+          f[1] += m;
+        }
+        for (int c = 0; c < front; c++) {
+          float x = f[c];
+          float y = b0 * x + b1 * x1[c] + b2 * x2[c] - a1 * y1[c] - a2 * y2[c];
+          x2[c] = x1[c];
+          x1[c] = x;
+          y2[c] = y1[c];
+          y1[c] = y;
+          f[c] = y;
+        }
+        for (int c = 0; c < ch; c++) {
+          if (ch >= 6 && c == 3) continue;
+          float a = f[c] < 0 ? -f[c] : f[c];
+          if (a > pk) pk = a;
+        }
+        env += (pk - env) * (pk > env ? aAtk : aRel);
+        float e = env < 0.012f ? 0.012f : env;
+        float tg = (float) Math.pow(0.17f / e, 0.6);
+        if (tg > 3.2f) tg = 3.2f;
+        if (tg < 0.45f) tg = 0.45f;
+        gain += (tg - gain) * (tg < gain ? gDown : gUp);
+        for (int c = 0; c < ch; c++) {
+          float y = f[c] * gain;
+          if (y > 0.8f) y = 0.8f + 0.2f * (float) Math.tanh((y - 0.8f) / 0.2f);
+          else if (y < -0.8f) y = -0.8f - 0.2f * (float) Math.tanh((-y - 0.8f) / 0.2f);
+          out.putShort((short) Math.round(y * 32767f));
+        }
+      }
+      in.position(lim);
+      out.flip();
+    }
+  }
+
+  private static AudioSink voiceSink(Context c) {
+    return new DefaultAudioSink.Builder(c).setAudioProcessors(new AudioProcessor[] { new VoiceProc() }).build();
+  }
+
   private static class FixAudio extends MediaCodecAudioRenderer {
     FixAudio(Context c, MediaCodecSelector sel, boolean fb, Handler eh, AudioRendererEventListener al) {
-      super(c, MediaCodecAdapter.Factory.getDefault(c), sel, fb, eh, al, new DefaultAudioSink.Builder(c).build());
+      super(c, MediaCodecAdapter.Factory.getDefault(c), sel, fb, eh, al, voiceSink(c));
     }
 
     protected MediaFormat getMediaFormat(Format format, String codecMimeType, int codecMaxInputSize, float codecOperatingRate) {
@@ -1088,6 +1336,9 @@ public class PlPlugin extends Plugin {
             } catch (Throwable t) { }
           }
           if (isFfAudio(r)) {
+            try {
+              r = r.getClass().getConstructor(Handler.class, AudioRendererEventListener.class, AudioSink.class).newInstance(eh, al, voiceSink(getContext()));
+            } catch (Throwable t) { }
             if (!dropFfAudio) ff.add(r);
           } else {
             head.add(r);
@@ -1119,7 +1370,7 @@ public class PlPlugin extends Plugin {
   }
 
   private String effDec() {
-    return decFix != null ? decFix : lDec;
+    return lDec;
   }
 
   private void restartAt(long pos) {
@@ -1182,7 +1433,9 @@ public class PlPlugin extends Plugin {
     pv.setPlayer(null);
     DefaultHttpDataSource.Factory hf = new DefaultHttpDataSource.Factory()
       .setAllowCrossProtocolRedirects(true)
-      .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36");
+      .setConnectTimeoutMs(15000)
+      .setReadTimeoutMs(20000)
+      .setUserAgent(UA);
     final DefaultDataSource.Factory df = new DefaultDataSource.Factory(getContext(), hf);
     final DataSource.Factory lf = new DataSource.Factory() {
       @Override
@@ -1192,7 +1445,6 @@ public class PlPlugin extends Plugin {
     };
     int mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON;
     if ("HW".equals(dec)) mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF;
-    else if ("SW".equals(dec)) mode = DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER;
     MediaCodecSelector sel = new MediaCodecSelector() {
       @Override
       public List<MediaCodecInfo> getDecoderInfos(String mime, boolean secure, boolean tunneling) throws MediaCodecUtil.DecoderQueryException {
@@ -1202,12 +1454,6 @@ public class PlPlugin extends Plugin {
           for (MediaCodecInfo i : all) if (i.hardwareAccelerated && !i.softwareOnly) hw.add(i);
           return hw.isEmpty() ? all : hw;
         }
-        if ("SW".equals(dec)) {
-          List<MediaCodecInfo> out = new ArrayList<MediaCodecInfo>();
-          for (MediaCodecInfo i : all) if (i.softwareOnly) out.add(i);
-          for (MediaCodecInfo i : all) if (!i.softwareOnly) out.add(i);
-          return out;
-        }
         return all;
       }
     };
@@ -1216,11 +1462,12 @@ public class PlPlugin extends Plugin {
     base.setExtensionRendererMode(mode)
       .setEnableDecoderFallback(!hwOnly)
       .setMediaCodecSelector(sel);
+    try { base.getClass().getMethod("forceEnableMediaCodecAsynchronousQueueing").invoke(base); } catch (Throwable t) { }
     RenderersFactory rf = wrapRf(base, false, hwOnly || noFf, false, sel, !hwOnly);
     int mn = Math.max(1000, lBmin);
     int mx = Math.max(mn, lBmax);
     DefaultLoadControl lc = new DefaultLoadControl.Builder()
-      .setBufferDurationsMs(mn, mx, Math.min(2500, mn), Math.min(5000, mn))
+      .setBufferDurationsMs(mn, mx, Math.min(2500, mn), Math.min(8000, mn))
       .build();
     DefaultMediaSourceFactory msf = new DefaultMediaSourceFactory(lf);
     if (!noCache && url.startsWith("http") && lVmb > 0) {
@@ -1273,9 +1520,15 @@ public class PlPlugin extends Plugin {
     final int maxh = call.getInt("maxh", 0);
     final String dec = call.getString("dec", "HW+");
     final int vmb = call.getInt("vmb", 512);
+    final String ssz = call.getString("sz", "Normal");
+    final String scol = call.getString("col", "White");
+    final String sbgs = call.getString("bgs", "Shadow");
     ui(new Runnable() {
       public void run() {
         try {
+          subSz = ssz;
+          subCol = scol;
+          subBgs = sbgs;
           lUrl = url;
           lSpeed = speed;
           lBmin = bmin;
@@ -1284,7 +1537,6 @@ public class PlPlugin extends Plugin {
           lDec = dec;
           lVmb = vmb;
           aStage = 0;
-          decFix = null;
           decTried = false;
           noFf = false;
           noAudio = false;
@@ -1295,8 +1547,10 @@ public class PlPlugin extends Plugin {
           goodPos = 0;
           bad.clear();
           vlcTried = false;
-          vlcSw = false;
-          if ("VLC".equals(dec)) {
+          vlcLoop = false;
+          vlcPauseAfter = false;
+          vlcSw = "SW".equals(dec) || "VLC".equals(dec);
+          if (vlcSw) {
             startVlc(0, true);
           } else {
             startPlayer(0, 0, true, false);
@@ -1368,7 +1622,7 @@ public class PlPlugin extends Plugin {
         vlc.setTime((long) ms);
       } else if (player != null) {
         if (ready && ms > 5000 && !player.isCurrentMediaItemSeekable() && fbOk()) {
-          fallbackVlc((long) ms);
+          fallbackVlc((long) ms, false);
         } else {
           player.seekTo((long) ms);
         }
@@ -1401,6 +1655,7 @@ public class PlPlugin extends Plugin {
   public void loop(PluginCall call) {
     final boolean on = Boolean.TRUE.equals(call.getBoolean("on", false));
     ui(() -> {
+      vlcLoop = on;
       if (player != null) player.setRepeatMode(on ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
     });
     call.resolve();
@@ -1462,7 +1717,7 @@ public class PlPlugin extends Plugin {
     final String text = call.getString("text", "");
     ui(() -> {
       try {
-        if (player == null) {
+        if (player == null && vlc == null) {
           call.reject("no player");
           return;
         }
@@ -1470,6 +1725,16 @@ public class PlPlugin extends Plugin {
         FileOutputStream fo = new FileOutputStream(f);
         fo.write(text.getBytes("UTF-8"));
         fo.close();
+        if (vlc != null) {
+          vlc.getClass().getMethod("addSlave", int.class, Uri.class, boolean.class).invoke(vlc, 0, Uri.fromFile(f), true);
+          handler.postDelayed(new Runnable() {
+            public void run() {
+              if (vlc != null) notifyListeners("pl", snapV("tracks"));
+            }
+          }, 500);
+          call.resolve();
+          return;
+        }
         List<MediaItem.SubtitleConfiguration> list = new ArrayList<>();
         for (MediaItem.SubtitleConfiguration c : subs) list.add(c.buildUpon().setSelectionFlags(0).build());
         list.add(new MediaItem.SubtitleConfiguration.Builder(Uri.fromFile(f))
@@ -1498,6 +1763,9 @@ public class PlPlugin extends Plugin {
     final String sz = call.getString("sz", "Normal");
     final String col = call.getString("col", "White");
     final String bgs = call.getString("bgs", "Shadow");
+    subSz = sz;
+    subCol = col;
+    subBgs = bgs;
     ui(() -> {
       if (pv == null) return;
       SubtitleView sv = pv.getSubtitleView();
@@ -1634,35 +1902,74 @@ public class PlPlugin extends Plugin {
     final int w = Math.max(64, call.getInt("w", 320));
     ui(() -> {
       try {
-        if (player == null || pv == null) {
-          call.resolve(new JSObject());
-          return;
-        }
-        View vv = pv.getVideoSurfaceView();
-        VideoSize vs = player.getVideoSize();
-        if (vv == null || vs.width <= 0 || vs.height <= 0) {
-          call.resolve(new JSObject());
-          return;
-        }
-        int bh = Math.max(1, Math.round(w * (float) vs.height / vs.width));
-        final Bitmap bmp = Bitmap.createBitmap(w, bh, Bitmap.Config.ARGB_8888);
-        if (vv instanceof TextureView) {
-          thumbDone(call, ((TextureView) vv).getBitmap(bmp));
-        } else if (vv instanceof SurfaceView && Build.VERSION.SDK_INT >= 26) {
-          PixelCopy.request((SurfaceView) vv, bmp, new PixelCopy.OnPixelCopyFinishedListener() {
-            @Override
-            public void onPixelCopyFinished(int r) {
-              if (r == PixelCopy.SUCCESS) thumbDone(call, bmp);
-              else call.resolve(new JSObject());
+        ArrayList<View> cand = new ArrayList<View>();
+        int vw = 0;
+        int vh = 0;
+        if (vlc != null && vlv != null) {
+          surfaces(vlv, cand);
+          try {
+            org.videolan.libvlc.interfaces.IMedia.VideoTrack vt = vlc.getCurrentVideoTrack();
+            if (vt != null) {
+              vw = vt.width;
+              vh = vt.height;
             }
-          }, handler);
-        } else {
-          call.resolve(new JSObject());
+          } catch (Throwable t) { }
+        } else if (player != null && pv != null) {
+          View sv = pv.getVideoSurfaceView();
+          if (sv != null) cand.add(sv);
+          VideoSize vs = player.getVideoSize();
+          vw = vs.width;
+          vh = vs.height;
         }
+        if (cand.isEmpty() || vw <= 0 || vh <= 0) {
+          call.resolve(new JSObject());
+          return;
+        }
+        grab(call, cand, 0, w, Math.max(1, Math.round(w * (float) vh / vw)));
       } catch (Exception e) {
         call.resolve(new JSObject());
       }
     });
+  }
+
+  private void surfaces(View v, List<View> out) {
+    if (v instanceof SurfaceView || v instanceof TextureView) {
+      out.add(v);
+      return;
+    }
+    if (v instanceof ViewGroup) {
+      ViewGroup g = (ViewGroup) v;
+      for (int i = 0; i < g.getChildCount(); i++) surfaces(g.getChildAt(i), out);
+    }
+  }
+
+  // Copy the picture from the first video surface that is not empty.
+  private void grab(final PluginCall call, final List<View> cand, final int i, final int w, final int bh) {
+    if (i >= cand.size()) {
+      call.resolve(new JSObject());
+      return;
+    }
+    View vv = cand.get(i);
+    try {
+      final Bitmap bmp = Bitmap.createBitmap(w, bh, Bitmap.Config.ARGB_8888);
+      if (vv instanceof TextureView) {
+        Bitmap b = ((TextureView) vv).getBitmap(bmp);
+        if (b != null && !blank(b)) thumbDone(call, b);
+        else grab(call, cand, i + 1, w, bh);
+      } else if (vv instanceof SurfaceView && Build.VERSION.SDK_INT >= 26) {
+        PixelCopy.request((SurfaceView) vv, bmp, new PixelCopy.OnPixelCopyFinishedListener() {
+          @Override
+          public void onPixelCopyFinished(int r) {
+            if (r == PixelCopy.SUCCESS && !blank(bmp)) thumbDone(call, bmp);
+            else grab(call, cand, i + 1, w, bh);
+          }
+        }, handler);
+      } else {
+        grab(call, cand, i + 1, w, bh);
+      }
+    } catch (Throwable e) {
+      grab(call, cand, i + 1, w, bh);
+    }
   }
 
   @PluginMethod
@@ -1724,7 +2031,8 @@ public class PlPlugin extends Plugin {
             MediaStore.Video.Media.SIZE,
             MediaStore.Video.Media.DURATION,
             MediaStore.Video.Media.DATE_ADDED,
-            MediaStore.Video.Media.BUCKET_DISPLAY_NAME
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.Media.TITLE
           };
           c = getContext().getContentResolver().query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, cols, null, null, MediaStore.Video.Media.DATE_ADDED + " DESC");
           while (c != null && c.moveToNext() && arr.length() < n) {
@@ -1732,7 +2040,10 @@ public class PlPlugin extends Plugin {
             if (size <= 0) continue;
             JSObject x = new JSObject();
             x.put("uri", ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, c.getLong(0)).toString());
-            x.put("name", c.isNull(1) ? "video" : c.getString(1));
+            String nm = c.isNull(1) ? "" : c.getString(1);
+            if (nm == null || nm.trim().isEmpty()) nm = c.isNull(6) ? "" : c.getString(6);
+            if (nm == null || nm.trim().isEmpty()) nm = "Video";
+            x.put("name", nm);
             x.put("size", size);
             x.put("dur", c.isNull(3) ? 0L : c.getLong(3));
             x.put("added", c.isNull(4) ? 0L : c.getLong(4));
@@ -1751,22 +2062,89 @@ public class PlPlugin extends Plugin {
     }).start();
   }
 
+  private Bitmap storeThumb(Uri uri, int w) {
+    try {
+      if (Build.VERSION.SDK_INT >= 29) {
+        return getContext().getContentResolver().loadThumbnail(uri, new Size(w, Math.round(w * 9f / 16f)), null);
+      }
+      return MediaStore.Video.Thumbnails.getThumbnail(getContext().getContentResolver(), ContentUris.parseId(uri), MediaStore.Video.Thumbnails.MINI_KIND, null);
+    } catch (Throwable e) {
+      return null;
+    }
+  }
+
+  // A real picture from the video itself: at the given time, or a few spots in the first part if no time is given.
+  private Bitmap frameAt(Uri uri, long ms, int w) {
+    MediaMetadataRetriever r = new MediaMetadataRetriever();
+    try {
+      String sc = uri.getScheme();
+      if ("http".equals(sc) || "https".equals(sc)) {
+        HashMap<String, String> h = new HashMap<String, String>();
+        h.put("User-Agent", UA);
+        r.setDataSource(uri.toString(), h);
+      } else if ("file".equals(sc)) {
+        r.setDataSource(uri.getPath());
+      } else {
+        r.setDataSource(getContext(), uri);
+      }
+      long dur = 0;
+      try { dur = Long.parseLong(r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)); } catch (Throwable t) { }
+      long[] ts;
+      if (ms > 0) {
+        long t0 = dur > 4000 ? Math.min(ms, dur - 2000) : ms;
+        ts = new long[] { t0, Math.max(1000, dur / 10) };
+      } else {
+        ts = new long[] { Math.max(1000, dur / 10), Math.max(1000, dur / 4), Math.max(1000, dur / 2), 1000 };
+      }
+      for (long t : ts) {
+        Bitmap b = r.getFrameAtTime(Math.max(0, t) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+        if (b == null || b.getWidth() <= 0) continue;
+        int bh = Math.max(1, Math.round(w * (float) b.getHeight() / b.getWidth()));
+        Bitmap sb = Bitmap.createScaledBitmap(b, w, bh, true);
+        if (!blank(sb)) return sb;
+      }
+    } catch (Throwable e) {
+    } finally {
+      try { r.release(); } catch (Throwable e) { }
+    }
+    return null;
+  }
+
+  // Web links can hang, so give up after a few seconds.
+  private Bitmap frameTimed(final Uri uri, final long ms, final int w) {
+    final Bitmap[] res = new Bitmap[1];
+    Thread t = new Thread(new Runnable() {
+      public void run() {
+        res[0] = frameAt(uri, ms, w);
+      }
+    });
+    t.setDaemon(true);
+    t.start();
+    try { t.join(9000); } catch (InterruptedException e) { }
+    return res[0];
+  }
+
   @PluginMethod
   public void vthumb(final PluginCall call) {
     final String u = call.getString("uri", "");
     final int w = Math.max(64, call.getInt("w", 320));
+    final double ms = call.getDouble("ms", 0.0);
     new Thread(new Runnable() {
       public void run() {
         JSObject o = new JSObject();
         try {
           Uri uri = Uri.parse(u);
-          Bitmap b;
-          if (Build.VERSION.SDK_INT >= 29) {
-            b = getContext().getContentResolver().loadThumbnail(uri, new Size(w, Math.round(w * 9f / 16f)), null);
+          String sc = uri.getScheme();
+          Bitmap b = null;
+          if ("http".equals(sc) || "https".equals(sc)) {
+            String low = u.toLowerCase(Locale.ROOT);
+            if (!low.contains(".m3u8") && !low.contains(".mpd")) b = frameTimed(uri, (long) ms, w);
           } else {
-            b = MediaStore.Video.Thumbnails.getThumbnail(getContext().getContentResolver(), ContentUris.parseId(uri), MediaStore.Video.Thumbnails.MINI_KIND, null);
+            if (ms <= 0) b = storeThumb(uri, w);
+            if (b == null || blank(b)) b = frameAt(uri, (long) ms, w);
+            if ((b == null || blank(b)) && ms > 0) b = storeThumb(uri, w);
           }
-          if (b != null) {
+          if (b != null && !blank(b)) {
             ByteArrayOutputStream bo = new ByteArrayOutputStream();
             b.compress(Bitmap.CompressFormat.JPEG, 60, bo);
             o.put("img", "data:image/jpeg;base64," + Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP));
@@ -1780,7 +2158,7 @@ public class PlPlugin extends Plugin {
   @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 8);
+    o.put("v", 9);
     call.resolve(o);
   }
 
@@ -1935,6 +2313,8 @@ public class PlPlugin extends Plugin {
     fxBoost = call.getInt("boost", 100);
     fxBass = call.getInt("bass", 0);
     fxEq = Boolean.TRUE.equals(call.getBoolean("eq", false));
+    final boolean vc = Boolean.TRUE.equals(call.getBoolean("voice", false));
+    vcOn = vc;
     try {
       JSArray a = call.getArray("b");
       if (a != null) {
@@ -1942,8 +2322,12 @@ public class PlPlugin extends Plugin {
       }
     } catch (Exception e) { }
     ui(() -> {
-      if (vlc != null) vlc.setVolume(Math.max(0, Math.min(200, fxBoost)));
-      else applyFx();
+      if (vlc != null) {
+        vlcFx();
+        if (vlcVc != vc) vlcRestart();
+      } else {
+        applyFx();
+      }
     });
     call.resolve();
   }
@@ -1994,7 +2378,7 @@ public class PlPlugin extends Plugin {
     try {
       getContext().getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
     } catch (Exception e) { }
-    String name = "video";
+    String name = "";
     long size = 0;
     Cursor c = null;
     try {
@@ -2008,6 +2392,14 @@ public class PlPlugin extends Plugin {
     } catch (Exception e) {
     } finally {
       if (c != null) c.close();
+    }
+    if (name == null || name.trim().isEmpty()) {
+      String ls = u.getLastPathSegment();
+      if (ls != null) {
+        int k = Math.max(ls.lastIndexOf('/'), ls.lastIndexOf(':'));
+        name = ls.substring(k + 1);
+      }
+      if (name == null || name.trim().isEmpty()) name = "Video";
     }
     JSObject o = new JSObject();
     o.put("uri", u.toString());
@@ -2101,6 +2493,13 @@ public class PlPlugin extends Plugin {
   protected void handleOnStop() {
     if (player != null && !bgPlay) {
       try { player.pause(); } catch (Exception e) { }
+    }
+    if (vlc != null && !bgPlay) {
+      try {
+        vlcWant = false;
+        wantPlay = false;
+        vlc.pause();
+      } catch (Throwable e) { }
     }
   }
 

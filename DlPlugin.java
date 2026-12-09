@@ -234,41 +234,6 @@ public class DlPlugin extends Plugin {
     }).start();
   }
 
-  private long dirSize(File f) {
-    File[] l = f.listFiles();
-    if (l == null) return f.length();
-    long s = 0;
-    for (File c : l) s += c.isDirectory() ? dirSize(c) : c.length();
-    return s;
-  }
-
-  private void delDir(File f, boolean keep) {
-    File[] l = f.listFiles();
-    if (l != null) for (File c : l) delDir(c, false);
-    if (!keep) f.delete();
-  }
-
-  @PluginMethod
-  public void cacheSize(final PluginCall call) {
-    new Thread(new Runnable() {
-      public void run() {
-        JSObject o = new JSObject();
-        o.put("size", dirSize(getContext().getCacheDir()));
-        call.resolve(o);
-      }
-    }).start();
-  }
-
-  @PluginMethod
-  public void cacheClear(final PluginCall call) {
-    new Thread(new Runnable() {
-      public void run() {
-        delDir(getContext().getCacheDir(), true);
-        call.resolve();
-      }
-    }).start();
-  }
-
   @PluginMethod
   public void clip(final PluginCall call) {
     getActivity().runOnUiThread(new Runnable() {
@@ -308,7 +273,7 @@ public class DlPlugin extends Plugin {
   @PluginMethod
   public void ver(PluginCall call) {
     JSObject o = new JSObject();
-    o.put("v", 5);
+    o.put("v", 6);
     call.resolve(o);
   }
 
@@ -434,6 +399,25 @@ public class DlPlugin extends Plugin {
     call.resolve();
   }
 
+  // Decode %XX and repair names the server sent as UTF-8 bytes read as Latin-1.
+  private static String fixName(String n) {
+    if (n == null) return "";
+    try { if (n.indexOf('%') >= 0) n = java.net.URLDecoder.decode(n.replace("+", "%2B"), "UTF-8"); } catch (Exception e) { }
+    try {
+      boolean hi = false;
+      for (int i = 0; i < n.length(); i++) {
+        char ch = n.charAt(i);
+        if (ch > 255) { hi = false; break; }
+        if (ch > 127) hi = true;
+      }
+      if (hi) {
+        String t = new String(n.getBytes("ISO-8859-1"), "UTF-8");
+        if (t.indexOf('\uFFFD') < 0) n = t;
+      }
+    } catch (Exception e) { }
+    return n.trim();
+  }
+
   @PluginMethod
   public void info(final PluginCall call) {
     final String url = call.getString("url");
@@ -446,19 +430,34 @@ public class DlPlugin extends Plugin {
           String cd = c.getHeaderField("Content-Disposition");
           String nm = "";
           if (cd != null) {
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("filename\\*=(?:UTF-8|utf-8)''([^;]+)").matcher(cd);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("(?i)filename\\*\\s*=\\s*([\\w-]+)'[^']*'([^;]+)").matcher(cd);
             if (m.find()) {
-              try { nm = java.net.URLDecoder.decode(m.group(1).trim(), "UTF-8"); } catch (Exception e) { }
+              try { nm = java.net.URLDecoder.decode(m.group(2).trim().replace("+", "%2B"), m.group(1)); } catch (Exception e) { }
             }
             if (nm.isEmpty()) {
-              m = java.util.regex.Pattern.compile("filename=\"?([^\";]+)\"?").matcher(cd);
-              if (m.find()) nm = m.group(1).trim();
+              m = java.util.regex.Pattern.compile("(?i)filename\\s*=\\s*\"?([^\";]+)\"?").matcher(cd);
+              if (m.find()) nm = fixName(m.group(1).trim());
             }
           }
           if (nm.isEmpty()) {
-            String path = c.getURL().getPath();
-            nm = path.substring(path.lastIndexOf('/') + 1);
-            try { nm = java.net.URLDecoder.decode(nm, "UTF-8"); } catch (Exception e) { }
+            java.net.URL fu = c.getURL();
+            String q = fu.getQuery();
+            if (q != null) {
+              for (String key : new String[] {"response-content-disposition", "filename", "file_name", "fileName", "file", "name", "title"}) {
+                java.util.regex.Matcher qm = java.util.regex.Pattern.compile("(?:^|&)" + key + "=([^&]+)").matcher(q);
+                if (qm.find()) {
+                  String v = fixName(qm.group(1));
+                  java.util.regex.Matcher fm = java.util.regex.Pattern.compile("(?i)filename\\*?=(?:UTF-8'')?\"?([^\";]+)\"?").matcher(v);
+                  if (fm.find()) v = fm.group(1);
+                  v = v.substring(v.lastIndexOf('/') + 1).trim();
+                  if (!v.isEmpty()) { nm = v; break; }
+                }
+              }
+            }
+            if (nm.isEmpty()) {
+              String path = fu.getPath();
+              nm = fixName(path.substring(path.lastIndexOf('/') + 1));
+            }
           }
           c.disconnect();
           JSObject o = new JSObject();
