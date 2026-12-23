@@ -1583,6 +1583,27 @@ public class PlPlugin extends Plugin {
     });
   }
 
+  // video link sent from the website
+  @PluginMethod
+  public void launch(PluginCall call) {
+    JSObject o = new JSObject();
+    Intent i = getActivity().getIntent();
+    if (i != null && Intent.ACTION_VIEW.equals(i.getAction()) && i.getData() != null
+        && (i.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+      o.put("url", i.getData().toString());
+      o.put("title", i.getStringExtra("title"));
+      i.setAction(Intent.ACTION_MAIN);
+    }
+    call.resolve(o);
+  }
+
+  @Override
+  protected void handleOnNewIntent(Intent intent) {
+    super.handleOnNewIntent(intent);
+    getActivity().setIntent(intent);
+    notifyListeners("launch", new JSObject());
+  }
+
   @PluginMethod
   public void play(PluginCall call) {
     ui(() -> {

@@ -829,4 +829,7 @@ try{navigator.getBattery().then(b=>{const u=()=>{$("#bt").innerHTML=ic("batt")+M
 
 window.__pip=on=>{if(on){pnClose(1);ovH(true)}else showUi()};
 fillIc();go("home");if(NATIVE)DL.screen({orient:"auto",immersive:false}).catch(()=>{});if(NATIVE&&!S.s.onb)onboard();
+/* video link sent from the website */
+function extOpen(){PL.launch().then(r=>{if(!r||!r.url)return;const ob=$(".onb");if(ob)ob.remove();if($("#pl").classList.contains("show"))close2_();const u=r.url,t=r.title||"",e=S.h.find(x=>x.u===u&&x.tn);open_(t||(e?e.n:(qName(u)||nameOf(u))),u,"stream");if(!t&&!e)trackTitle(u)}).catch(()=>{})}
+if(NATIVE){PL.addListener("launch",extOpen);extOpen()}
 </script></body></html>
