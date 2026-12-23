@@ -24,7 +24,7 @@ jobs:
           npm i @capacitor/core @capacitor/cli @capacitor/android
           cat > capacitor.config.json <<'JSON'
           {
-            "appId": "com.moflixbd.app",
+            "appId": "com.nexusplayer.app",
             "appName": "Nexus Player",
             "webDir": "www",
             "backgroundColor": "#15141a",
