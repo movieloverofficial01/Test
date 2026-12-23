@@ -34,10 +34,12 @@ jobs:
           }
           JSON
           npx cap add android
-          D=android/app/src/main/java/com/moflixbd/app
+          D=android/app/src/main/java/com/nexusplayer/app
           mkdir -p $D
           cp DlPlugin.java PlPlugin.java MainActivity.java $D/
+          sed -i 's/com\.moflixbd/com.nexusplayer/g' $D/*.java
           M=android/app/src/main/AndroidManifest.xml
+          sed -i 's|</activity>|<intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="http" /><data android:scheme="https" /><data android:mimeType="video/*" /></intent-filter></activity>|' $M
           sed -i 's/<application/<application android:usesCleartextTraffic="true"/' $M
           sed -i 's/<activity\b/<activity android:supportsPictureInPicture="true"/' $M
           sed -i 's|<application|<uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' $M
